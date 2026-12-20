@@ -7,6 +7,7 @@ poller plus a tiny HTTP surface so it survives on Render's free web tier.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import hmac
 import logging
@@ -17,11 +18,15 @@ import smtplib
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from email.mime.image import MIMEImage
+from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+from io import BytesIO
 from typing import Any
 
 import requests
-from flask import Flask, jsonify, request
+from flask import Flask, Response, jsonify, redirect, request
+from PIL import Image, ImageDraw
 
 # --------------------------------------------------------------------- config
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -44,7 +49,9 @@ TZ_OFFSET_MIN = int(os.getenv("TZ_OFFSET_MIN", "330"))
 ACTIVE_START_H = int(os.getenv("ACTIVE_START_HOUR", "5"))
 ACTIVE_END_H = int(os.getenv("ACTIVE_END_HOUR", "23"))
 MIN_TIER = int(os.getenv("MIN_TIER", "1"))
+CLOCK = os.getenv("CLOCK", "24").lower()
 DRY_RUN = os.getenv("DRY_RUN", "").lower() in ("1", "true", "yes")
+IMAGES = os.getenv("IMAGES", "1").lower() not in ("0", "false", "no")
 
 STATE_FILE = os.getenv("STATE_FILE", "state.json")
 
@@ -67,23 +74,28 @@ MAP_LINK = f"https://pokemongo.com/map?lat={TARGET_LAT}&lng={TARGET_LNG}&z=18"
 
 PRIORITIES = {"min": 1, "low": 2, "default": 3, "high": 4, "urgent": 5}
 
+BANNER_SIZE = (640, 360)
+ICON_SIZE = (192, 192)
+MAX_SRC_BYTES = 6 * 1024 * 1024
+
 app = Flask(__name__)
 
 # --------------------------------------------------------------------- schema probing
 # The boss field name is not documented and has changed before. Try candidates
 # in order at boot, keep the first the API accepts, and extract generically.
 CANDIDATES: list[list[str]] = [
+    ["fortId", "imageUrl", "raidBoss { name imageUrl }"],
+    ["fortId", "imageUrl", "raidBoss { name }"],
+    ["fortId", "imageUrl", "pokemon { name imageUrl }"],
+    ["fortId", "imageUrl", "boss { name imageUrl }"],
+    ["fortId", "imageUrl", "raidBossName", "bossImageUrl"],
+    ["fortId", "imageUrl", "raidBoss { name }", "bossImageUrl"],
+    ["fortId", "imageUrl", "pokemonName", "pokemonImageUrl"],
+    ["imageUrl", "raidBoss { name imageUrl }"],
+    ["imageUrl", "raidBossName", "bossImageUrl"],
+    ["imageUrl"],
     ["fortId", "raidBoss { name }"],
-    ["fortId", "raidBoss { pokemonName }"],
-    ["fortId", "pokemon { name }"],
-    ["fortId", "boss { name }"],
-    ["fortId", "raidPokemon { name }"],
-    ["fortId", "raidBossName"],
-    ["fortId", "pokemonName"],
-    ["fortId", "bossName"],
     ["raidBoss { name }"],
-    ["pokemon { name }"],
-    ["raidBossName"],
     ["fortId"],
     [],
 ]
@@ -98,12 +110,25 @@ BOSS_PATHS = [
     ("bossName", None),
 ]
 
+BOSS_IMG_PATHS = [
+    ("raidBoss", "imageUrl"),
+    ("pokemon", "imageUrl"),
+    ("boss", "imageUrl"),
+    ("raidPokemon", "imageUrl"),
+    ("bossImageUrl", None),
+    ("pokemonImageUrl", None),
+]
+
 _active_extra: list[str] | None = None
 _probe_lock = threading.Lock()
 
 # --------------------------------------------------------------------- state
 _lock = threading.Lock()
 _state: dict[str, Any] = {"seen": {}, "last": None, "last_error": None, "last_raw": None}
+
+_img_cache: dict[str, tuple[bytes, str]] = {}
+_img_src: dict[str, str] = {}
+_gym_images: dict[str, str] = {}
 
 
 def load_state() -> None:
@@ -165,7 +190,8 @@ def parse_ts(iso: str) -> datetime | None:
 
 
 def hhmm(dt: datetime) -> str:
-    return dt.astimezone(timezone(timedelta(minutes=TZ_OFFSET_MIN))).strftime("%H:%M")
+    fmt = "%-I:%M %p" if CLOCK in ("12", "12h") else "%H:%M"
+    return dt.astimezone(timezone(timedelta(minutes=TZ_OFFSET_MIN))).strftime(fmt)
 
 
 def human_gap(delta: timedelta) -> str:
@@ -205,6 +231,11 @@ def tier_label(rating: str | None) -> tuple[int, str, str]:
     return value, f"{value}-star", f"{value}-star"
 
 
+def looks_like_egg(url: str) -> bool:
+    tail = url.split("?")[0].rstrip("/").rsplit("/", 1)[-1].lower()
+    return "egg" in tail
+
+
 _DEX_CACHE: dict[str, str] = {}
 
 
@@ -242,10 +273,148 @@ def extract_boss(raid: dict) -> str:
     return ""
 
 
+def extract_boss_image(raid: dict) -> str:
+    for key, sub in BOSS_IMG_PATHS:
+        value = raid.get(key)
+        if isinstance(value, dict):
+            value = value.get(sub) if sub else None
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    egg = raid.get("eggImageUrl") or ""
+    # The map reuses the egg slot for the boss sprite, so this is only
+    # trustworthy once the egg has actually hatched.
+    return "" if looks_like_egg(egg) else egg
+
+
+# --------------------------------------------------------------------- images
+def base_url() -> str:
+    return (os.getenv("PUBLIC_BASE_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").rstrip("/")
+
+
+def _fetch_bytes(url: str) -> bytes:
+    resp = requests.get(url, timeout=15, headers={"user-agent": "gym-watch/1.3"}, stream=True)
+    resp.raise_for_status()
+    chunks, total = [], 0
+    for chunk in resp.iter_content(65536):
+        total += len(chunk)
+        if total > MAX_SRC_BYTES:
+            break
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _cover_crop(im: Image.Image, size: tuple[int, int]) -> Image.Image:
+    tw, th = size
+    scale = max(tw / im.width, th / im.height)
+    im = im.resize(
+        (max(tw, int(im.width * scale) + 1), max(th, int(im.height * scale) + 1)),
+        Image.LANCZOS,
+    )
+    left = (im.width - tw) // 2
+    top = (im.height - th) // 2
+    return im.crop((left, top, left + tw, top + th))
+
+
+def make_banner(url: str) -> tuple[bytes, str]:
+    with Image.open(BytesIO(_fetch_bytes(url))) as im:
+        im = _cover_crop(im.convert("RGB"), BANNER_SIZE)
+        out = BytesIO()
+        im.save(out, "JPEG", quality=82, optimize=True)
+    return out.getvalue(), "image/jpeg"
+
+
+def make_icon(url: str) -> tuple[bytes, str]:
+    with Image.open(BytesIO(_fetch_bytes(url))) as im:
+        im = im.convert("RGBA")
+        im.thumbnail(ICON_SIZE, Image.LANCZOS)
+        out = BytesIO()
+        im.save(out, "PNG", optimize=True)
+    return out.getvalue(), "image/png"
+
+
+def make_boss_card(url: str) -> tuple[bytes, str]:
+    """Sprite centred on a dark gradient card — reads as a raid card, not a sticker."""
+    with Image.open(BytesIO(_fetch_bytes(url))) as sprite:
+        sprite = sprite.convert("RGBA")
+    w, h = BANNER_SIZE
+    card = Image.new("RGB", BANNER_SIZE, (18, 20, 26))
+    draw = ImageDraw.Draw(card)
+    top, bot = (38, 42, 54), (14, 15, 19)
+    for y in range(h):
+        t = y / (h - 1)
+        draw.line([(0, y), (w, y)], fill=tuple(int(top[i] + (bot[i] - top[i]) * t) for i in range(3)))
+    sprite.thumbnail((int(h * 0.82), int(h * 0.82)), Image.LANCZOS)
+    card.paste(sprite, ((w - sprite.width) // 2, (h - sprite.height) // 2), sprite)
+    out = BytesIO()
+    card.save(out, "JPEG", quality=86, optimize=True)
+    return out.getvalue(), "image/jpeg"
+
+
+def _serve(cache_key: str, src: str, builder) -> Response:
+    cached = _img_cache.get(cache_key)
+    if cached:
+        return Response(cached[0], mimetype=cached[1], headers={"Cache-Control": "public, max-age=86400"})
+    if not src:
+        return Response("", status=404)
+    try:
+        data, ctype = builder(src)
+    except Exception as exc:
+        log.warning("image render failed (%s): %s", cache_key, exc)
+        return redirect(src)
+    if len(_img_cache) > 60:
+        _img_cache.clear()
+    _img_cache[cache_key] = (data, ctype)
+    return Response(data, mimetype=ctype, headers={"Cache-Control": "public, max-age=86400"})
+
+
+def _register(store: dict[str, str], url: str, suffix: str) -> str:
+    base = base_url()
+    if not base or not url or not IMAGES:
+        return ""
+    digest = hashlib.sha1(url.encode()).hexdigest()[:16]
+    if len(store) > 80:
+        store.clear()
+    store[digest] = url
+    return f"{base}/img/{suffix}/{digest}"
+
+
+def register_icon(url: str) -> str:
+    return _register(_img_src, url, "icon") + (".png" if url else "")
+
+
+def register_boss_card(url: str) -> str:
+    return _register(_img_src, url, "boss") + (".jpg" if url else "")
+
+
+def gym_banner(gym: dict) -> str:
+    base = base_url()
+    src = gym.get("image") or ""
+    if not base or not src or not IMAGES:
+        return ""
+    _gym_images[gym["id"]] = src
+    return f"{base}/img/gym/{gym['id']}.jpg"
+
+
+@app.get("/img/gym/<gym_id>.jpg")
+def gym_image(gym_id: str):
+    return _serve(f"gym:{gym_id}", _gym_images.get(gym_id, ""), make_banner)
+
+
+@app.get("/img/icon/<key>.png")
+def icon_image(key: str):
+    return _serve(f"icon:{key}", _img_src.get(key, ""), make_icon)
+
+
+@app.get("/img/boss/<key>.jpg")
+def boss_image(key: str):
+    return _serve(f"boss:{key}", _img_src.get(key, ""), make_boss_card)
+
+
 # --------------------------------------------------------------------- push
-def push_ntfy(title: str, body: str, priority: str, tags: list[str] | None) -> None:
+def push_ntfy(title: str, body: str, priority: str, tags: list[str] | None,
+              banner: str = "", icon: str = "") -> None:
     """JSON publish — UTF-8 clean, no header encoding to worry about."""
-    payload = {
+    payload: dict[str, Any] = {
         "topic": NTFY_TOPIC,
         "title": title,
         "message": body,
@@ -254,22 +423,26 @@ def push_ntfy(title: str, body: str, priority: str, tags: list[str] | None) -> N
     }
     if tags:
         payload["tags"] = tags
+    if banner:
+        payload["attach"] = banner
+    if icon:
+        payload["icon"] = icon
 
     resp = requests.post(f"{NTFY_SERVER}/", json=payload, timeout=15)
     if resp.status_code >= 400:
-        # Fall back to the header style with an ASCII-folded title.
-        legacy = requests.post(
-            f"{NTFY_SERVER}/{NTFY_TOPIC}",
-            data=body.encode("utf-8"),
-            headers={"Title": ascii_safe(title), "Priority": str(PRIORITIES.get(priority, 3)), "Click": MAP_LINK},
-            timeout=15,
-        )
+        headers = {"Title": ascii_safe(title), "Priority": str(PRIORITIES.get(priority, 3)), "Click": MAP_LINK}
+        if banner:
+            headers["Attach"] = banner
+        if icon:
+            headers["Icon"] = icon
+        legacy = requests.post(f"{NTFY_SERVER}/{NTFY_TOPIC}", data=body.encode("utf-8"), headers=headers, timeout=15)
         legacy.raise_for_status()
 
 
-def push(title: str, body: str, priority: str = "default", tags: list[str] | None = None) -> None:
+def push(title: str, body: str, priority: str = "default", tags: list[str] | None = None,
+         banner: str = "", icon: str = "") -> None:
     if DRY_RUN:
-        log.info("[dry-run] %s | %s", title, body.replace("\n", " / "))
+        log.info("[dry-run] %s | %s | img=%s", title, body.replace("\n", " / "), bool(banner or icon))
         return
 
     attempted: list[str] = []
@@ -278,7 +451,7 @@ def push(title: str, body: str, priority: str = "default", tags: list[str] | Non
     if NTFY_TOPIC:
         attempted.append("ntfy")
         try:
-            push_ntfy(title, body, priority, tags)
+            push_ntfy(title, body, priority, tags, banner, icon)
             delivered.append("ntfy")
         except Exception as exc:
             log.warning("ntfy push failed: %s", exc)
@@ -286,15 +459,20 @@ def push(title: str, body: str, priority: str = "default", tags: list[str] | Non
     if TELEGRAM_TOKEN and TELEGRAM_CHAT_ID:
         attempted.append("telegram")
         try:
-            requests.post(
-                f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
-                json={
-                    "chat_id": TELEGRAM_CHAT_ID,
-                    "text": f"{title}\n\n{body}\n\n{MAP_LINK}",
-                    "disable_web_page_preview": True,
-                },
-                timeout=15,
-            ).raise_for_status()
+            if banner:
+                resp = requests.post(
+                    f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendPhoto",
+                    json={"chat_id": TELEGRAM_CHAT_ID, "photo": banner, "caption": f"{title}\n\n{body}"},
+                    timeout=20,
+                )
+            else:
+                resp = requests.post(
+                    f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
+                    json={"chat_id": TELEGRAM_CHAT_ID, "text": f"{title}\n\n{body}\n\n{MAP_LINK}",
+                          "disable_web_page_preview": True},
+                    timeout=15,
+                )
+            resp.raise_for_status()
             delivered.append("telegram")
         except Exception as exc:
             log.warning("telegram push failed: %s", exc)
@@ -302,10 +480,18 @@ def push(title: str, body: str, priority: str = "default", tags: list[str] | Non
     if SMTP_HOST and MAIL_TO and SMTP_USER:
         attempted.append("email")
         try:
-            msg = MIMEText(f"{body}\n\n{MAP_LINK}", "plain", "utf-8")
+            msg = MIMEMultipart()
             msg["Subject"] = title
             msg["From"] = SMTP_USER
             msg["To"] = MAIL_TO
+            msg.attach(MIMEText(f"{body}\n\n{MAP_LINK}", "plain", "utf-8"))
+            if banner:
+                try:
+                    img = MIMEImage(_fetch_bytes(banner), _subtype="jpeg")
+                    img.add_header("Content-Disposition", "inline", filename="gym.jpg")
+                    msg.attach(img)
+                except Exception as exc:
+                    log.warning("email image failed: %s", exc)
             if SMTP_PORT == 465:
                 server = smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=20)
             else:
@@ -322,7 +508,9 @@ def push(title: str, body: str, priority: str = "default", tags: list[str] | Non
         attempted.append("webhook")
         try:
             requests.post(
-                WEBHOOK_URL, json={"title": title, "body": body, "url": MAP_LINK}, timeout=15
+                WEBHOOK_URL,
+                json={"title": title, "body": body, "url": MAP_LINK, "image": banner, "icon": icon},
+                timeout=15,
             ).raise_for_status()
             delivered.append("webhook")
         except Exception as exc:
@@ -359,7 +547,7 @@ def gql(extra: list[str]) -> dict:
         json={"query": build_query(extra), "variables": {"input": payload}},
         headers={
             "content-type": "application/json",
-            "user-agent": "gym-watch/1.1",
+            "user-agent": "gym-watch/1.3",
             "origin": "https://pokemongo.com",
             "referer": "https://pokemongo.com/",
         },
@@ -410,6 +598,7 @@ def fetch_gyms() -> tuple[list[dict], Any]:
                 "name": gym.get("name") or "Unnamed gym",
                 "lat": loc["latitude"],
                 "lng": loc["longitude"],
+                "image": gym.get("imageUrl") or "",
                 "raid": gym.get("raid"),
             }
         )
@@ -447,6 +636,7 @@ def poll_once() -> dict:
 
     result["gym"] = {"id": gym["id"], "name": gym["name"]}
     raid = gym.get("raid")
+    banner = gym_banner(gym)
 
     with _lock:
         seen = _state["seen"]
@@ -467,6 +657,7 @@ def poll_once() -> dict:
         now = datetime.now(timezone.utc)
         tier, tier_text, _slug = tier_label(raid.get("rating"))
         boss = extract_boss(raid)
+        icon = register_icon(raid.get("eggImageUrl") or "")
 
         key = f"{gym['id']}:{hatch_iso}"
         record = seen.setdefault(key, {"egg": False, "hatch": False})
@@ -475,16 +666,16 @@ def poll_once() -> dict:
             record["egg"] = True
             if tier >= MIN_TIER and within_active_hours():
                 body = (
-                    f"A {tier_text} raid egg has appeared.\n\n"
-                    f"Hatches at {hhmm(hatch)} ({human_gap(hatch - now)} from now).\n"
-                    f"Gym: {gym['name']}\n\n"
-                    f"Tap to open the map."
+                    f"A {tier_text} egg has appeared. "
+                    f"Hatches at {hhmm(hatch)}, {human_gap(hatch - now)} from now."
                 )
                 push(
                     f"Egg reported — {gym['name']}",
                     body,
                     "high" if tier >= 5 else "default",
                     ["egg"],
+                    banner,
+                    icon,
                 )
                 result["events"].append("egg")
 
@@ -495,15 +686,16 @@ def poll_once() -> dict:
                     boss = species_from_url(raid.get("eggImageUrl") or "")
                 species = boss or f"an unidentified {tier_text} boss"
                 ends = hatch + timedelta(minutes=RAID_LENGTH_MIN)
-                left = ends - now
-                body = (
-                    f"The {tier_text} egg hatched into {species}.\n\n"
-                    f"Raid ends around {hhmm(ends)}"
-                    + (f" ({human_gap(left)} left).\n" if left.total_seconds() > 0 else ".\n")
-                    + f"Gym: {gym['name']}\n\n"
-                    f"Tap to open the map."
+                body = f"The {tier_text} egg hatched into {species}. Raid ends {hhmm(ends)}."
+                card = register_boss_card(extract_boss_image(raid)) or banner
+                push(
+                    f"Hatched: {boss or 'boss'} — {gym['name']}",
+                    body,
+                    "high",
+                    ["crossed_swords"],
+                    card,
+                    icon,
                 )
-                push(f"Hatched: {boss or 'boss'} — {gym['name']}", body, "high", ["crossed_swords"])
                 result["events"].append("hatch")
 
         cutoff = now - timedelta(hours=3)
@@ -554,6 +746,8 @@ def healthz():
         target=[TARGET_LAT, TARGET_LNG],
         schema=_active_extra,
         dry_run=DRY_RUN,
+        images=IMAGES,
+        base=base_url() or None,
         channels={
             "ntfy": bool(NTFY_TOPIC),
             "telegram": bool(TELEGRAM_TOKEN and TELEGRAM_CHAT_ID),
@@ -589,32 +783,36 @@ def test_notifications():
     if not hmac.compare_digest(supplied, TEST_NOTIFICATION_TOKEN):
         return jsonify(error="Unauthorized"), 401
 
+    gym = {"id": GYM_ID or "test-gym", "name": GYM_NAME or "Test Gym",
+           "image": next(iter(_gym_images.values()), "")}
+    banner = gym_banner(gym)
+    sprite = next(iter(_img_src.values()), "")
+    icon = register_icon(sprite)
+    card = register_boss_card(sprite) or banner
+
     push(
-        "Egg reported — Test Gym",
-        "A 5-star raid egg has appeared.\n\n"
-        "Hatches at 13:15 (20 min from now).\n"
-        "Gym: Test Gym\n\n"
-        "Tap to open the map.\n\n"
-        "[SIMULATED TEST — not a real raid]",
+        f"Egg reported — {gym['name']}",
+        "A 5-star egg has appeared. Hatches at 13:15, 20 min from now.\n[SIMULATED]",
         "high",
         ["egg"],
+        banner,
+        icon,
     )
     push(
-        "Hatched: Mewtwo — Test Gym",
-        "The 5-star egg hatched into Mewtwo.\n\n"
-        "Raid ends around 13:45 (30 min from now).\n"
-        "Gym: Test Gym\n\n"
-        "Tap to open the map.\n\n"
-        "[SIMULATED TEST — not a real raid]",
+        f"Hatched: Mewtwo — {gym['name']}",
+        "The 5-star egg hatched into Mewtwo. Raid ends 13:45.\n[SIMULATED]",
         "high",
         ["crossed_swords"],
+        card,
+        icon,
     )
-    return jsonify(ok=True, sent=["egg", "hatch"], simulated=True)
+    return jsonify(ok=True, sent=["egg", "hatch"], simulated=True,
+                   banner=bool(banner), card=bool(card), icon=bool(icon))
 
 
 @app.get("/test")
 def test_push():
-    push("Test alert", "gym-watch is connected and can reach your phone.\n\nNothing else to do.", "default")
+    push("Test alert", "gym-watch is connected and can reach your phone.", "default")
     return jsonify(ok=True, dry_run=DRY_RUN)
 
 
