@@ -23,6 +23,7 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from io import BytesIO
 from typing import Any
+from urllib.parse import quote, urlparse
 
 import requests
 from flask import Flask, Response, jsonify, redirect, request
@@ -78,25 +79,36 @@ BANNER_SIZE = (640, 360)
 ICON_SIZE = (192, 192)
 MAX_SRC_BYTES = 6 * 1024 * 1024
 
+ALLOWED_IMG_HOSTS = (
+    "googleusercontent.com",
+    "googleapis.com",
+    "nianticlabs.com",
+    "scopely.com",
+)
+
 app = Flask(__name__)
 
 # --------------------------------------------------------------------- schema probing
-# The boss field name is not documented and has changed before. Try candidates
-# in order at boot, keep the first the API accepts, and extract generically.
-CANDIDATES: list[list[str]] = [
-    ["fortId", "imageUrl", "raidBoss { name imageUrl }"],
-    ["fortId", "imageUrl", "raidBoss { name }"],
-    ["fortId", "imageUrl", "pokemon { name imageUrl }"],
-    ["fortId", "imageUrl", "boss { name imageUrl }"],
-    ["fortId", "imageUrl", "raidBossName", "bossImageUrl"],
-    ["fortId", "imageUrl", "raidBoss { name }", "bossImageUrl"],
-    ["fortId", "imageUrl", "pokemonName", "pokemonImageUrl"],
-    ["imageUrl", "raidBoss { name imageUrl }"],
-    ["imageUrl", "raidBossName", "bossImageUrl"],
+# Gym-level fields and raid-level fields are separate selection sets. Probe the
+# gym set first, then boss fields inside the raid set, keeping whatever the API
+# accepts. Both are re-probed if a poll starts erroring.
+GYM_CANDIDATES: list[list[str]] = [
+    ["fortId", "imageUrl"],
     ["imageUrl"],
-    ["fortId", "raidBoss { name }"],
-    ["raidBoss { name }"],
     ["fortId"],
+    [],
+]
+
+RAID_CANDIDATES: list[list[str]] = [
+    ["raidBoss { name imageUrl }"],
+    ["raidBoss { name }"],
+    ["raidBoss { imageUrl }"],
+    ["raidBoss { pokemonName }"],
+    ["pokemon { name imageUrl }"],
+    ["pokemon { name }"],
+    ["raidBossName"],
+    ["pokemonName"],
+    ["bossName"],
     [],
 ]
 
@@ -119,16 +131,14 @@ BOSS_IMG_PATHS = [
     ("pokemonImageUrl", None),
 ]
 
-_active_extra: list[str] | None = None
+_active_gym: list[str] | None = None
+_active_raid: list[str] | None = None
 _probe_lock = threading.Lock()
 
 # --------------------------------------------------------------------- state
 _lock = threading.Lock()
 _state: dict[str, Any] = {"seen": {}, "last": None, "last_error": None, "last_raw": None}
-
 _img_cache: dict[str, tuple[bytes, str]] = {}
-_img_src: dict[str, str] = {}
-_gym_images: dict[str, str] = {}
 
 
 def load_state() -> None:
@@ -204,31 +214,27 @@ def human_gap(delta: timedelta) -> str:
 
 
 def ascii_safe(value: str) -> str:
-    """HTTP headers are latin-1; fold anything the wire can't carry."""
     folded = (
-        value.replace("\u2014", "-")
-        .replace("\u2013", "-")
-        .replace("\u2018", "'")
-        .replace("\u2019", "'")
-        .replace("\u201c", '"')
-        .replace("\u201d", '"')
+        value.replace("\u2014", "-").replace("\u2013", "-")
+        .replace("\u2018", "'").replace("\u2019", "'")
+        .replace("\u201c", '"').replace("\u201d", '"')
     )
     return folded.encode("latin-1", "replace").decode("latin-1")
 
 
-def tier_label(rating: str | None) -> tuple[int, str, str]:
+def tier_label(rating: str | None) -> tuple[int, str]:
     """Campfire encodes tiers oddly: 6 = Mega 4*, 7 = Mega 6*, >10 = Shadow."""
     try:
         value = int(rating or 0)
     except ValueError:
-        return 0, "Unknown-tier", "unknown-tier"
+        return 0, "Unknown-tier"
     if value > 10:
-        return value % 10, f"Shadow {value % 10}-star", f"shadow-{value % 10}-star"
+        return value % 10, f"Shadow {value % 10}-star"
     if value == 6:
-        return 4, "Mega 4-star", "mega-4-star"
+        return 4, "Mega 4-star"
     if value == 7:
-        return 6, "Mega 6-star", "mega-6-star"
-    return value, f"{value}-star", f"{value}-star"
+        return 6, "Mega 6-star"
+    return value, f"{value}-star"
 
 
 def looks_like_egg(url: str) -> bool:
@@ -263,8 +269,8 @@ def species_from_url(url: str) -> str:
     return ""
 
 
-def extract_boss(raid: dict) -> str:
-    for key, sub in BOSS_PATHS:
+def _extract(raid: dict, paths: list[tuple[str, str | None]]) -> str:
+    for key, sub in paths:
         value = raid.get(key)
         if isinstance(value, dict):
             value = value.get(sub) if sub else None
@@ -273,16 +279,17 @@ def extract_boss(raid: dict) -> str:
     return ""
 
 
+def extract_boss(raid: dict) -> str:
+    return _extract(raid, BOSS_PATHS)
+
+
 def extract_boss_image(raid: dict) -> str:
-    for key, sub in BOSS_IMG_PATHS:
-        value = raid.get(key)
-        if isinstance(value, dict):
-            value = value.get(sub) if sub else None
-        if isinstance(value, str) and value.strip():
-            return value.strip()
+    found = _extract(raid, BOSS_IMG_PATHS)
+    if found:
+        return found
     egg = raid.get("eggImageUrl") or ""
-    # The map reuses the egg slot for the boss sprite, so this is only
-    # trustworthy once the egg has actually hatched.
+    # The map reuses the egg slot for the boss sprite, so only trust it once
+    # the egg has actually hatched.
     return "" if looks_like_egg(egg) else egg
 
 
@@ -291,8 +298,22 @@ def base_url() -> str:
     return (os.getenv("PUBLIC_BASE_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").rstrip("/")
 
 
+def img_url(kind: str, src: str, ext: str) -> str:
+    base = base_url()
+    if not base or not src or not IMAGES:
+        return ""
+    return f"{base}/img/{kind}.{ext}?u={quote(src, safe='')}"
+
+
+def host_ok(url: str) -> bool:
+    if not url.startswith("https://"):
+        return False
+    host = (urlparse(url).hostname or "").lower()
+    return any(host == h or host.endswith("." + h) for h in ALLOWED_IMG_HOSTS)
+
+
 def _fetch_bytes(url: str) -> bytes:
-    resp = requests.get(url, timeout=15, headers={"user-agent": "gym-watch/1.3"}, stream=True)
+    resp = requests.get(url, timeout=15, headers={"user-agent": "gym-watch/1.4"}, stream=True)
     resp.raise_for_status()
     chunks, total = [], 0
     for chunk in resp.iter_content(65536):
@@ -350,70 +371,50 @@ def make_boss_card(url: str) -> tuple[bytes, str]:
     return out.getvalue(), "image/jpeg"
 
 
-def _serve(cache_key: str, src: str, builder) -> Response:
-    cached = _img_cache.get(cache_key)
-    if cached:
-        return Response(cached[0], mimetype=cached[1], headers={"Cache-Control": "public, max-age=86400"})
+BUILDERS = {"gym": (make_banner, "image/jpeg"), "icon": (make_icon, "image/png"),
+            "boss": (make_boss_card, "image/jpeg")}
+
+
+def _serve(kind: str, src: str) -> Response:
+    builder, ctype = BUILDERS[kind]
     if not src:
         return Response("", status=404)
+    if not host_ok(src):
+        return Response("bad host", status=400)
+    cache_key = f"{kind}:{src}"
+    cached = _img_cache.get(cache_key)
+    if cached:
+        return Response(cached[0], mimetype=cached[1],
+                        headers={"Cache-Control": "public, max-age=86400"})
     try:
         data, ctype = builder(src)
     except Exception as exc:
-        log.warning("image render failed (%s): %s", cache_key, exc)
+        log.warning("image render failed (%s): %s", kind, exc)
         return redirect(src)
-    if len(_img_cache) > 60:
+    if len(_img_cache) > 80:
         _img_cache.clear()
     _img_cache[cache_key] = (data, ctype)
     return Response(data, mimetype=ctype, headers={"Cache-Control": "public, max-age=86400"})
 
 
-def _register(store: dict[str, str], url: str, suffix: str) -> str:
-    base = base_url()
-    if not base or not url or not IMAGES:
-        return ""
-    digest = hashlib.sha1(url.encode()).hexdigest()[:16]
-    if len(store) > 80:
-        store.clear()
-    store[digest] = url
-    return f"{base}/img/{suffix}/{digest}"
+@app.get("/img/gym.jpg")
+def gym_image():
+    return _serve("gym", request.args.get("u", ""))
 
 
-def register_icon(url: str) -> str:
-    return _register(_img_src, url, "icon") + (".png" if url else "")
+@app.get("/img/icon.png")
+def icon_image():
+    return _serve("icon", request.args.get("u", ""))
 
 
-def register_boss_card(url: str) -> str:
-    return _register(_img_src, url, "boss") + (".jpg" if url else "")
-
-
-def gym_banner(gym: dict) -> str:
-    base = base_url()
-    src = gym.get("image") or ""
-    if not base or not src or not IMAGES:
-        return ""
-    _gym_images[gym["id"]] = src
-    return f"{base}/img/gym/{gym['id']}.jpg"
-
-
-@app.get("/img/gym/<gym_id>.jpg")
-def gym_image(gym_id: str):
-    return _serve(f"gym:{gym_id}", _gym_images.get(gym_id, ""), make_banner)
-
-
-@app.get("/img/icon/<key>.png")
-def icon_image(key: str):
-    return _serve(f"icon:{key}", _img_src.get(key, ""), make_icon)
-
-
-@app.get("/img/boss/<key>.jpg")
-def boss_image(key: str):
-    return _serve(f"boss:{key}", _img_src.get(key, ""), make_boss_card)
+@app.get("/img/boss.jpg")
+def boss_image():
+    return _serve("boss", request.args.get("u", ""))
 
 
 # --------------------------------------------------------------------- push
 def push_ntfy(title: str, body: str, priority: str, tags: list[str] | None,
               banner: str = "", icon: str = "") -> None:
-    """JSON publish — UTF-8 clean, no header encoding to worry about."""
     payload: dict[str, Any] = {
         "topic": NTFY_TOPIC,
         "title": title,
@@ -435,7 +436,8 @@ def push_ntfy(title: str, body: str, priority: str, tags: list[str] | None,
             headers["Attach"] = banner
         if icon:
             headers["Icon"] = icon
-        legacy = requests.post(f"{NTFY_SERVER}/{NTFY_TOPIC}", data=body.encode("utf-8"), headers=headers, timeout=15)
+        legacy = requests.post(f"{NTFY_SERVER}/{NTFY_TOPIC}", data=body.encode("utf-8"),
+                               headers=headers, timeout=15)
         legacy.raise_for_status()
 
 
@@ -525,18 +527,18 @@ def push(title: str, body: str, priority: str = "default", tags: list[str] | Non
 
 
 # --------------------------------------------------------------------- fetch
-def build_query(extra: list[str]) -> str:
-    pad = (" " + " ".join(extra)) if extra else ""
+def build_query(gym_extra: list[str], raid_extra: list[str]) -> str:
+    g = (" " + " ".join(gym_extra)) if gym_extra else ""
+    r = (" " + " ".join(raid_extra)) if raid_extra else ""
     return (
         "query GymWatch($input: RealityChannelMapObjectsInLatLngBoundsInput!) {"
         " realityChannelMapObjectsInLatLngBounds(input: $input) {"
-        " pgoGym { name location { latitude longitude }"
-        f" raid {{ rating hatchTime eggImageUrl{pad} }}"
-        " } } }"
+        f" pgoGym {{ name location {{ latitude longitude }}{g}"
+        f" raid {{ rating hatchTime eggImageUrl{r} }} }} }}"
     )
 
 
-def gql(extra: list[str]) -> dict:
+def gql(gym_extra: list[str], raid_extra: list[str]) -> dict:
     payload = {
         "sources": [{"name": "PGO", "dropTypes": ["PGO_GYM"]}],
         "realityChannelId": REALITY_CHANNEL_ID,
@@ -544,10 +546,10 @@ def gql(extra: list[str]) -> dict:
     }
     resp = requests.post(
         GRAPHQL_URL,
-        json={"query": build_query(extra), "variables": {"input": payload}},
+        json={"query": build_query(gym_extra, raid_extra), "variables": {"input": payload}},
         headers={
             "content-type": "application/json",
-            "user-agent": "gym-watch/1.3",
+            "user-agent": "gym-watch/1.4",
             "origin": "https://pokemongo.com",
             "referer": "https://pokemongo.com/",
         },
@@ -559,31 +561,43 @@ def gql(extra: list[str]) -> dict:
     return body
 
 
-def probe_schema(force: bool = False) -> list[str]:
-    global _active_extra
+def probe_schema(force: bool = False) -> tuple[list[str], list[str]]:
+    global _active_gym, _active_raid
     with _probe_lock:
-        if _active_extra is not None and not force:
-            return _active_extra
-        for candidate in CANDIDATES:
+        if _active_gym is not None and _active_raid is not None and not force:
+            return _active_gym, _active_raid
+
+        gym_extra: list[str] = []
+        for candidate in GYM_CANDIDATES:
             try:
-                gql(candidate)
+                gql(candidate, [])
             except Exception:
                 continue
-            _active_extra = candidate
-            log.info("schema: using extra fields %s", candidate or "(none)")
-            return candidate
-        _active_extra = []
-        log.warning("schema probe exhausted — boss name unavailable")
-        return []
+            gym_extra = candidate
+            break
+        log.info("schema: gym fields %s", gym_extra or "(none)")
+
+        raid_extra: list[str] = []
+        for candidate in RAID_CANDIDATES:
+            try:
+                gql(gym_extra, candidate)
+            except Exception:
+                continue
+            raid_extra = candidate
+            break
+        log.info("schema: raid fields %s", raid_extra or "(none)")
+
+        _active_gym, _active_raid = gym_extra, raid_extra
+        return gym_extra, raid_extra
 
 
 def fetch_gyms() -> tuple[list[dict], Any]:
-    extra = probe_schema()
+    gym_extra, raid_extra = probe_schema()
     try:
-        body = gql(extra)
+        body = gql(gym_extra, raid_extra)
     except Exception:
-        extra = probe_schema(force=True)
-        body = gql(extra)
+        gym_extra, raid_extra = probe_schema(force=True)
+        body = gql(gym_extra, raid_extra)
 
     rows = (body.get("data") or {}).get("realityChannelMapObjectsInLatLngBounds") or []
     out = []
@@ -634,15 +648,15 @@ def poll_once() -> dict:
         _state["last"] = result
         return result
 
-    result["gym"] = {"id": gym["id"], "name": gym["name"]}
+    result["gym"] = {"id": gym["id"], "name": gym["name"], "matched_by_id": bool(gym["id"])}
     raid = gym.get("raid")
-    banner = gym_banner(gym)
+    banner = img_url("gym", gym.get("image") or "", "jpg")
 
     with _lock:
         seen = _state["seen"]
 
         if not raid:
-            seen.pop(gym["id"], None)
+            seen.pop(gym["id"] or gym["name"], None)
             _state["last"] = result
             save_state()
             return result
@@ -655,11 +669,11 @@ def poll_once() -> dict:
             return result
 
         now = datetime.now(timezone.utc)
-        tier, tier_text, _slug = tier_label(raid.get("rating"))
+        tier, tier_text = tier_label(raid.get("rating"))
         boss = extract_boss(raid)
-        icon = register_icon(raid.get("eggImageUrl") or "")
+        icon = img_url("icon", raid.get("eggImageUrl") or "", "png")
 
-        key = f"{gym['id']}:{hatch_iso}"
+        key = f"{gym['id'] or gym['name']}:{hatch_iso}"
         record = seen.setdefault(key, {"egg": False, "hatch": False})
 
         if hatch > now and not record["egg"]:
@@ -669,38 +683,26 @@ def poll_once() -> dict:
                     f"A {tier_text} egg has appeared. "
                     f"Hatches at {hhmm(hatch)}, {human_gap(hatch - now)} from now."
                 )
-                push(
-                    f"Egg reported — {gym['name']}",
-                    body,
-                    "high" if tier >= 5 else "default",
-                    ["egg"],
-                    banner,
-                    icon,
-                )
+                push(f"Egg reported — {gym['name']}", body,
+                     "high" if tier >= 5 else "default", ["egg"], banner, icon)
                 result["events"].append("egg")
 
         if hatch <= now and not record["hatch"]:
             record["hatch"] = True
             if within_active_hours():
                 if not boss:
-                    boss = species_from_url(raid.get("eggImageUrl") or "")
+                    boss = species_from_url(extract_boss_image(raid) or raid.get("eggImageUrl") or "")
                 species = boss or f"an unidentified {tier_text} boss"
                 ends = hatch + timedelta(minutes=RAID_LENGTH_MIN)
                 body = f"The {tier_text} egg hatched into {species}. Raid ends {hhmm(ends)}."
-                card = register_boss_card(extract_boss_image(raid)) or banner
-                push(
-                    f"Hatched: {boss or 'boss'} — {gym['name']}",
-                    body,
-                    "high",
-                    ["crossed_swords"],
-                    card,
-                    icon,
-                )
+                card = img_url("boss", extract_boss_image(raid), "jpg") or banner
+                push(f"Hatched: {boss or 'boss'} — {gym['name']}", body, "high",
+                     ["crossed_swords"], card, icon)
                 result["events"].append("hatch")
 
         cutoff = now - timedelta(hours=3)
         for k in list(seen):
-            ts = parse_ts(k.split(":", 1)[1])
+            ts = parse_ts(k.split(":", 1)[-1])
             if ts and ts < cutoff:
                 del seen[k]
 
@@ -744,7 +746,7 @@ def healthz():
         ok=True,
         gym=GYM_ID,
         target=[TARGET_LAT, TARGET_LNG],
-        schema=_active_extra,
+        schema={"gym": _active_gym, "raid": _active_raid},
         dry_run=DRY_RUN,
         images=IMAGES,
         base=base_url() or None,
@@ -772,7 +774,7 @@ def check():
 
 @app.get("/raw")
 def raw():
-    return jsonify(raw=_state.get("last_raw"), schema=_active_extra)
+    return jsonify(raw=_state.get("last_raw"), schema={"gym": _active_gym, "raid": _active_raid})
 
 
 @app.post("/test-notifications")
@@ -783,31 +785,20 @@ def test_notifications():
     if not hmac.compare_digest(supplied, TEST_NOTIFICATION_TOKEN):
         return jsonify(error="Unauthorized"), 401
 
-    gym = {"id": GYM_ID or "test-gym", "name": GYM_NAME or "Test Gym",
-           "image": next(iter(_gym_images.values()), "")}
-    banner = gym_banner(gym)
-    sprite = next(iter(_img_src.values()), "")
-    icon = register_icon(sprite)
-    card = register_boss_card(sprite) or banner
+    gyms, _ = fetch_gyms()
+    gym = pick_target(gyms) or {"id": GYM_ID, "name": GYM_NAME or "Test Gym", "image": ""}
+    sprite = ((gym.get("raid") or {}).get("eggImageUrl")) or ""
+    banner = img_url("gym", gym.get("image") or "", "jpg")
+    icon = img_url("icon", sprite, "png")
+    card = img_url("boss", extract_boss_image(gym.get("raid") or {}), "jpg") or banner
 
-    push(
-        f"Egg reported — {gym['name']}",
-        "A 5-star egg has appeared. Hatches at 13:15, 20 min from now.\n[SIMULATED]",
-        "high",
-        ["egg"],
-        banner,
-        icon,
-    )
-    push(
-        f"Hatched: Mewtwo — {gym['name']}",
-        "The 5-star egg hatched into Mewtwo. Raid ends 13:45.\n[SIMULATED]",
-        "high",
-        ["crossed_swords"],
-        card,
-        icon,
-    )
-    return jsonify(ok=True, sent=["egg", "hatch"], simulated=True,
-                   banner=bool(banner), card=bool(card), icon=bool(icon))
+    push(f"Egg reported — {gym['name']}",
+         "A 5-star egg has appeared. Hatches at 13:15, 20 min from now.\n[SIMULATED]",
+         "high", ["egg"], banner, icon)
+    push(f"Hatched: Mewtwo — {gym['name']}",
+         "The 5-star egg hatched into Mewtwo. Raid ends 13:45.\n[SIMULATED]",
+         "high", ["crossed_swords"], card, icon)
+    return jsonify(ok=True, simulated=True, banner=bool(banner), card=bool(card), icon=bool(icon))
 
 
 @app.get("/test")
