@@ -1,8 +1,8 @@
 # gym-watch
 
 Polls the Pokemon GO map API for one gym and alerts when an egg spawns and
-again when it hatches. Authenticated ntfy is the primary channel; email is
-attempted immediately if ntfy fails.
+again when it hatches. Authenticated ntfy is the primary channel; Resend email
+via HTTPS is attempted immediately if ntfy fails.
 
 ## Deploy on Render
 
@@ -11,10 +11,11 @@ attempted immediately if ntfy fails.
 2. Create an ntfy.sh account, create a topic, and generate an access token.
 3. Set `NTFY_TOPIC` and `NTFY_TOKEN` in Render. Subscribe to the topic in
    the ntfy app while signed into the same ntfy account.
-4. Configure the SMTP variables below so email can act as the immediate
-   fallback if ntfy returns an error or is rate-limited.
+4. Create a Resend account, verify a sender domain/address, and create an API key.
+   Set RESEND_API_KEY, RESEND_FROM, and MAIL_TO in Render so email can act as
+   the immediate HTTPS fallback if ntfy returns an error or is rate-limited.
 5. Open `https://<your-app>.onrender.com/test`. It returns success only when
-   ntfy or email accepts the test alert.
+   ntfy or Resend accepts the test alert.
 6. Use `/check` to poll once by hand and inspect the latest result.
 
 ## Environment variables
@@ -23,10 +24,8 @@ attempted immediately if ntfy fails.
 | --- | --- | --- |
 | `NTFY_TOPIC` | — | ntfy topic name |
 | `NTFY_TOKEN` | — | ntfy access token; required for authenticated ntfy delivery |
-| `SMTP_HOST` | — | SMTP server hostname |
-| `SMTP_PORT` | 465 | 465 for SSL or 587 for STARTTLS |
-| `SMTP_USER` | — | SMTP login and sender address |
-| `SMTP_PASS` | — | SMTP password or provider app password |
+| `RESEND_API_KEY` | — | Resend API key |
+| `RESEND_FROM` | — | Verified sender, e.g. alerts@your-verified-domain.com |
 | `MAIL_TO` | — | Destination email address |
 | `TARGET_LAT` / `TARGET_LNG` | gym coordinates | Gym coordinates |
 | `GYM_ID` | configured gym ID | Exact gym match |
@@ -38,12 +37,14 @@ attempted immediately if ntfy fails.
 
 ## Delivery and expiry
 
-- ntfy is tried first. On any ntfy failure, email is attempted immediately.
-- If both providers fail, the next normal poll retries while the alert is
-  still relevant. There is no delayed queue.
+- ntfy is tried first. On any ntfy failure, Resend email over HTTPS is attempted immediately.
+- If ntfy returns HTTP 429, its Retry-After value is respected for the
+  lifetime of the running process; attempts during that cooldown go directly
+  to Resend. If both providers fail, the next normal poll retries while the
+  alert is still relevant. There is no delayed queue.
 - Egg alerts expire at the egg's hatch time. Hatch alerts expire at raid end
   (`hatchTime + RAID_LENGTH_MIN`). An expired alert is never sent later.
-- An event is marked delivered only after ntfy or SMTP accepts it. This
+- An event is marked delivered only after ntfy or Resend accepts it. This
   confirms provider acceptance, not that a phone or inbox displayed it.
 - Render's local JSON state may be lost on a redeploy, so an already-sent
   alert can occasionally be repeated after a restart.
