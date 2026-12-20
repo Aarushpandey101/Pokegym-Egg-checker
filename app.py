@@ -855,18 +855,22 @@ def test_notifications():
     hatch_ok = push(f"Hatched: {boss} — {gym['name']}",
                     f"The 5-star egg hatched into {boss}. Raid ends 13:45.\n[SIMULATED]",
                     "high", ["crossed_swords"], card, img_url("icon", boss_img, "png") or icon)
-    return jsonify(ok=egg_ok and hatch_ok, simulated=True, delivered={"egg": egg_ok, "hatch": hatch_ok},
-                   boss=boss, boss_img=boss_img or None, banner=bool(banner), card=bool(card)),
-           (200 if egg_ok and hatch_ok else 502)
+    return (
+        jsonify(ok=egg_ok and hatch_ok, simulated=True, delivered={"egg": egg_ok, "hatch": hatch_ok},
+                boss=boss, boss_img=boss_img or None, banner=bool(banner), card=bool(card)),
+        200 if egg_ok and hatch_ok else 502,
+    )
 
 
 @app.get("/test")
 def test_push():
     delivered = push("Test alert", "gym-watch test: ntfy primary and email fallback are configured.", "default")
-    return jsonify(ok=delivered, dry_run=DRY_RUN,
-                   channels={"ntfy_authenticated": bool(NTFY_TOPIC and NTFY_TOKEN),
-                             "email": bool(SMTP_HOST and MAIL_TO and SMTP_USER and SMTP_PASS)}),
-           (200 if delivered else 502)
+    return (
+        jsonify(ok=delivered, dry_run=DRY_RUN,
+                channels={"ntfy_authenticated": bool(NTFY_TOPIC and NTFY_TOKEN),
+                          "email": bool(SMTP_HOST and MAIL_TO and SMTP_USER and SMTP_PASS)}),
+        200 if delivered else 502,
+    )
 
 
 load_state()
