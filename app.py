@@ -8,18 +8,15 @@ Alerts are retried only by the normal poll cycle while the game event is active.
 from __future__ import annotations
 
 import json
+import base64
 import hmac
 import logging
 import math
 import os
 import re
-import smtplib
 import threading
 import time
 from datetime import datetime, timedelta, timezone
-from email.mime.image import MIMEImage
-from email.mime.multipart import MIMEMultipart
-from email.mime.text import MIMEText
 from io import BytesIO
 from typing import Any
 from urllib.parse import quote, urlparse
@@ -59,10 +56,8 @@ NTFY_SERVER = os.getenv("NTFY_SERVER", "https://ntfy.sh").rstrip("/")
 NTFY_TOPIC = os.getenv("NTFY_TOPIC", "").strip()
 NTFY_TOKEN = os.getenv("NTFY_TOKEN", "").strip()
 
-SMTP_HOST = os.getenv("SMTP_HOST", "").strip()
-SMTP_PORT = int(os.getenv("SMTP_PORT", "465"))
-SMTP_USER = os.getenv("SMTP_USER", "").strip()
-SMTP_PASS = os.getenv("SMTP_PASS", "").strip()
+RESEND_API_KEY = os.getenv("RESEND_API_KEY", "").strip()
+RESEND_FROM = os.getenv("RESEND_FROM", "").strip()
 MAIL_TO = os.getenv("MAIL_TO", "").strip()
 
 WEBHOOK_URL = os.getenv("WEBHOOK_URL", "").strip()
@@ -445,8 +440,15 @@ def boss_image():
 
 
 # --------------------------------------------------------------------- push
+_ntfy_retry_until = 0.0
+
+
 def push_ntfy(title: str, body: str, priority: str, tags: list[str] | None,
               banner: str = "", icon: str = "") -> None:
+    global _ntfy_retry_until
+    if time.monotonic() < _ntfy_retry_until:
+        raise RuntimeError("ntfy rate-limit cooldown is active")
+
     payload: dict[str, Any] = {
         "topic": NTFY_TOPIC,
         "title": title,
@@ -464,50 +466,53 @@ def push_ntfy(title: str, body: str, priority: str, tags: list[str] | None,
     headers = {"Authorization": f"Bearer {NTFY_TOKEN}"}
     resp = requests.post(f"{NTFY_SERVER}/", json=payload, headers=headers, timeout=15)
     if resp.status_code == 429:
-        retry_after = resp.headers.get("Retry-After", "unspecified")
-        raise requests.HTTPError(f"ntfy rate-limited (429; Retry-After={retry_after})", response=resp)
+        retry_after = resp.headers.get("Retry-After", "")
+        try:
+            _ntfy_retry_until = time.monotonic() + max(1, int(retry_after))
+        except (TypeError, ValueError):
+            pass
+        raise requests.HTTPError(
+            f"ntfy rate-limited (429; Retry-After={retry_after or 'unspecified'})",
+            response=resp,
+        )
     resp.raise_for_status()
 
 
 def push_email(title: str, body: str, banner: str = "") -> None:
-    if not (SMTP_HOST and MAIL_TO and SMTP_USER and SMTP_PASS):
-        raise RuntimeError("email backup is not fully configured")
+    if not (RESEND_API_KEY and RESEND_FROM and MAIL_TO):
+        raise RuntimeError("Resend email backup is not fully configured")
 
-    msg = MIMEMultipart()
-    msg["Subject"] = title
-    msg["From"] = SMTP_USER
-    msg["To"] = MAIL_TO
-    msg.attach(MIMEText(f"{body}\n\n{MAP_LINK}", "plain", "utf-8"))
+    payload: dict[str, Any] = {
+        "from": RESEND_FROM,
+        "to": [MAIL_TO],
+        "subject": title,
+        "text": f"{body}\\n\\n{MAP_LINK}",
+    }
     if banner:
         try:
-            img = MIMEImage(_fetch_bytes(banner), _subtype="jpeg")
-            img.add_header("Content-Disposition", "inline", filename="gym.jpg")
-            msg.attach(img)
+            image_data = base64.b64encode(_fetch_bytes(banner)).decode("ascii")
+            payload["attachments"] = [{"filename": "gym.jpg", "content": image_data}]
         except Exception as exc:
             log.warning("email image skipped: %s", exc)
 
-    server = None
-    try:
-        if SMTP_PORT == 465:
-            server = smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=20)
-        else:
-            server = smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=20)
-            server.starttls()
-        server.login(SMTP_USER, SMTP_PASS)
-        server.sendmail(SMTP_USER, [MAIL_TO], msg.as_string())
-    finally:
-        if server is not None:
-            try:
-                server.quit()
-            except Exception:
-                pass
+    resp = requests.post(
+        "https://api.resend.com/emails",
+        json=payload,
+        headers={
+            "Authorization": f"Bearer {RESEND_API_KEY}",
+            "Content-Type": "application/json",
+        },
+        timeout=20,
+    )
+    resp.raise_for_status()
+    log.info("Resend API accepted email (id=%s)", (resp.json() or {}).get("id", "unknown"))
 
 
 def push(title: str, body: str, priority: str = "default", tags: list[str] | None = None,
          banner: str = "", icon: str = "") -> bool:
-    """Try authenticated ntfy first, then email immediately; never queue stale alerts."""
+    """Try authenticated ntfy first, then Resend immediately; never queue stale alerts."""
     if DRY_RUN:
-        log.info("[dry-run] %s | %s | img=%s", title, body.replace("\n", " / "), bool(banner or icon))
+        log.info("[dry-run] %s | %s | img=%s", title, body.replace("\\n", " / "), bool(banner or icon))
         return True
 
     if NTFY_TOPIC and NTFY_TOKEN:
@@ -516,19 +521,19 @@ def push(title: str, body: str, priority: str = "default", tags: list[str] | Non
             log.info("ntfy accepted alert: %s", title)
             return True
         except Exception as exc:
-            log.warning("ntfy delivery failed; trying email fallback: %s", exc)
+            log.warning("ntfy delivery failed; trying Resend email fallback: %s", exc)
     elif NTFY_TOPIC:
         log.error("ntfy topic configured but NTFY_TOKEN is missing; using email fallback")
 
-    if SMTP_HOST and MAIL_TO and SMTP_USER and SMTP_PASS:
+    if RESEND_API_KEY and RESEND_FROM and MAIL_TO:
         try:
             push_email(title, body, banner)
             log.info("email accepted alert: %s", title)
             return True
         except Exception as exc:
-            log.warning("email fallback failed: %s", exc)
+            log.warning("Resend email fallback failed: %s", exc)
 
-    if not NTFY_TOPIC and not SMTP_HOST:
+    if not NTFY_TOPIC and not RESEND_API_KEY:
         log.error("no notification channel configured: %s", title)
     else:
         log.error("all configured notification channels failed: %s", title)
@@ -809,7 +814,7 @@ def healthz():
         channels={
             "ntfy": bool(NTFY_TOPIC and NTFY_TOKEN),
             "ntfy_authenticated": bool(NTFY_TOPIC and NTFY_TOKEN),
-            "email": bool(SMTP_HOST and MAIL_TO and SMTP_USER and SMTP_PASS),
+            "email": bool(RESEND_API_KEY and RESEND_FROM and MAIL_TO),
         },
         last=_state.get("last"),
         last_error=_state.get("last_error"),
@@ -868,7 +873,7 @@ def test_push():
     return (
         jsonify(ok=delivered, dry_run=DRY_RUN,
                 channels={"ntfy_authenticated": bool(NTFY_TOPIC and NTFY_TOKEN),
-                          "email": bool(SMTP_HOST and MAIL_TO and SMTP_USER and SMTP_PASS)}),
+                          "email": bool(RESEND_API_KEY and RESEND_FROM and MAIL_TO)}),
         200 if delivered else 502,
     )
 
