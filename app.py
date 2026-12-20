@@ -534,7 +534,7 @@ def build_query(gym_extra: list[str], raid_extra: list[str]) -> str:
         "query GymWatch($input: RealityChannelMapObjectsInLatLngBoundsInput!) {"
         " realityChannelMapObjectsInLatLngBounds(input: $input) {"
         f" pgoGym {{ name location {{ latitude longitude }}{g}"
-        f" raid {{ rating hatchTime eggImageUrl{r} }} }} }}"
+        f" raid {{ rating hatchTime eggImageUrl{r} }} }} }} }}"
     )
 
 
