@@ -7,7 +7,6 @@ poller plus a tiny HTTP surface so it survives on Render's free web tier.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import hmac
 import logging
@@ -84,14 +83,19 @@ ALLOWED_IMG_HOSTS = (
     "googleapis.com",
     "nianticlabs.com",
     "scopely.com",
+    "githubusercontent.com",
+)
+
+SPRITE_URL = (
+    "https://raw.githubusercontent.com/PokeMiners/pogo_assets/master/"
+    "Images/Pokemon/pokemon_icon_{dex:03d}_00.png"
 )
 
 app = Flask(__name__)
 
 # --------------------------------------------------------------------- schema probing
-# Gym-level fields and raid-level fields are separate selection sets. Probe the
-# gym set first, then boss fields inside the raid set, keeping whatever the API
-# accepts. Both are re-probed if a poll starts erroring.
+# Gym fields, boss name and boss image are three independent unknowns. Probe
+# them in order and keep whatever the API accepts; re-probe on poll errors.
 GYM_CANDIDATES: list[list[str]] = [
     ["fortId", "imageUrl"],
     ["imageUrl"],
@@ -99,36 +103,44 @@ GYM_CANDIDATES: list[list[str]] = [
     [],
 ]
 
-RAID_CANDIDATES: list[list[str]] = [
-    ["raidBoss { name imageUrl }"],
-    ["raidBoss { name }"],
-    ["raidBoss { imageUrl }"],
-    ["raidBoss { pokemonName }"],
-    ["pokemon { name imageUrl }"],
-    ["pokemon { name }"],
+BOSS_NAME_CANDIDATES: list[list[str]] = [
+    ["bossName"],
     ["raidBossName"],
     ["pokemonName"],
-    ["bossName"],
+    ["raidBoss { name }"],
+    ["pokemon { name }"],
+    [],
+]
+
+BOSS_IMG_CANDIDATES: list[list[str]] = [
+    ["bossImageUrl"],
+    ["raidImageUrl"],
+    ["imageUrl"],
+    ["bossImage"],
+    ["bossSpriteUrl"],
+    ["spriteUrl"],
+    ["pokemonImageUrl"],
     [],
 ]
 
 BOSS_PATHS = [
-    ("raidBoss", "name"),
-    ("pokemon", "name"),
-    ("boss", "name"),
-    ("raidPokemon", "name"),
+    ("bossName", None),
     ("raidBossName", None),
     ("pokemonName", None),
-    ("bossName", None),
+    ("raidBoss", "name"),
+    ("pokemon", "name"),
 ]
 
 BOSS_IMG_PATHS = [
+    ("bossImageUrl", None),
+    ("raidImageUrl", None),
+    ("imageUrl", None),
+    ("bossImage", None),
+    ("bossSpriteUrl", None),
+    ("spriteUrl", None),
+    ("pokemonImageUrl", None),
     ("raidBoss", "imageUrl"),
     ("pokemon", "imageUrl"),
-    ("boss", "imageUrl"),
-    ("raidPokemon", "imageUrl"),
-    ("bossImageUrl", None),
-    ("pokemonImageUrl", None),
 ]
 
 _active_gym: list[str] | None = None
@@ -139,6 +151,7 @@ _probe_lock = threading.Lock()
 _lock = threading.Lock()
 _state: dict[str, Any] = {"seen": {}, "last": None, "last_error": None, "last_raw": None}
 _img_cache: dict[str, tuple[bytes, str]] = {}
+_sprite_cache: dict[str, str] = {}
 
 
 def load_state() -> None:
@@ -245,8 +258,14 @@ def looks_like_egg(url: str) -> bool:
 _DEX_CACHE: dict[str, str] = {}
 
 
+def _clean_species(name: str) -> str:
+    base = name.lower().strip()
+    base = re.sub(r"^(mega|shadow|primal|dynamax)\s+", "", base)
+    base = re.sub(r"\s*\(.*?\)\s*$", "", base).strip()
+    return base.replace(" ", "-").replace(".", "").replace("'", "")
+
+
 def species_from_url(url: str) -> str:
-    """Last resort: some sprite URLs carry the species id or slug."""
     if not url:
         return ""
     tail = url.split("?")[0].rstrip("/").rsplit("/", 1)[-1]
@@ -269,6 +288,29 @@ def species_from_url(url: str) -> str:
     return ""
 
 
+def sprite_for_name(name: str) -> str:
+    """Derive a sprite from the boss name via PokeAPI dex lookup."""
+    key = _clean_species(name)
+    if not key:
+        return ""
+    if key in _sprite_cache:
+        return _sprite_cache[key]
+    try:
+        resp = requests.get(f"https://pokeapi.co/api/v2/pokemon/{quote(key)}", timeout=10)
+        if resp.status_code != 200:
+            return ""
+        dex = resp.json().get("id")
+        if not dex:
+            return ""
+        url = SPRITE_URL.format(dex=int(dex))
+        if len(_sprite_cache) > 120:
+            _sprite_cache.clear()
+        _sprite_cache[key] = url
+        return url
+    except Exception:
+        return ""
+
+
 def _extract(raid: dict, paths: list[tuple[str, str | None]]) -> str:
     for key, sub in paths:
         value = raid.get(key)
@@ -283,14 +325,14 @@ def extract_boss(raid: dict) -> str:
     return _extract(raid, BOSS_PATHS)
 
 
-def extract_boss_image(raid: dict) -> str:
+def extract_boss_image(raid: dict, boss_name: str = "") -> str:
     found = _extract(raid, BOSS_IMG_PATHS)
-    if found:
+    if found and not looks_like_egg(found):
         return found
     egg = raid.get("eggImageUrl") or ""
-    # The map reuses the egg slot for the boss sprite, so only trust it once
-    # the egg has actually hatched.
-    return "" if looks_like_egg(egg) else egg
+    if egg and not looks_like_egg(egg):
+        return egg
+    return sprite_for_name(boss_name)
 
 
 # --------------------------------------------------------------------- images
@@ -313,7 +355,7 @@ def host_ok(url: str) -> bool:
 
 
 def _fetch_bytes(url: str) -> bytes:
-    resp = requests.get(url, timeout=15, headers={"user-agent": "gym-watch/1.4"}, stream=True)
+    resp = requests.get(url, timeout=15, headers={"user-agent": "gym-watch/1.5"}, stream=True)
     resp.raise_for_status()
     chunks, total = [], 0
     for chunk in resp.iter_content(65536):
@@ -371,12 +413,11 @@ def make_boss_card(url: str) -> tuple[bytes, str]:
     return out.getvalue(), "image/jpeg"
 
 
-BUILDERS = {"gym": (make_banner, "image/jpeg"), "icon": (make_icon, "image/png"),
-            "boss": (make_boss_card, "image/jpeg")}
+BUILDERS = {"gym": make_banner, "icon": make_icon, "boss": make_boss_card}
 
 
 def _serve(kind: str, src: str) -> Response:
-    builder, ctype = BUILDERS[kind]
+    builder = BUILDERS[kind]
     if not src:
         return Response("", status=404)
     if not host_ok(src):
@@ -534,7 +575,7 @@ def build_query(gym_extra: list[str], raid_extra: list[str]) -> str:
         "query GymWatch($input: RealityChannelMapObjectsInLatLngBoundsInput!) {"
         " realityChannelMapObjectsInLatLngBounds(input: $input) {"
         f" pgoGym {{ name location {{ latitude longitude }}{g}"
-        f" raid {{ rating hatchTime eggImageUrl{r} }} }} }} }}"
+        f" raid {{ rating hatchTime eggImageUrl{r} }} }} }}"
     )
 
 
@@ -549,7 +590,7 @@ def gql(gym_extra: list[str], raid_extra: list[str]) -> dict:
         json={"query": build_query(gym_extra, raid_extra), "variables": {"input": payload}},
         headers={
             "content-type": "application/json",
-            "user-agent": "gym-watch/1.4",
+            "user-agent": "gym-watch/1.5",
             "origin": "https://pokemongo.com",
             "referer": "https://pokemongo.com/",
         },
@@ -577,18 +618,29 @@ def probe_schema(force: bool = False) -> tuple[list[str], list[str]]:
             break
         log.info("schema: gym fields %s", gym_extra or "(none)")
 
-        raid_extra: list[str] = []
-        for candidate in RAID_CANDIDATES:
+        name_extra: list[str] = []
+        for candidate in BOSS_NAME_CANDIDATES:
             try:
                 gql(gym_extra, candidate)
             except Exception:
                 continue
-            raid_extra = candidate
+            name_extra = candidate
             break
-        log.info("schema: raid fields %s", raid_extra or "(none)")
+        log.info("schema: boss name fields %s", name_extra or "(none)")
 
-        _active_gym, _active_raid = gym_extra, raid_extra
-        return gym_extra, raid_extra
+        img_extra: list[str] = []
+        for candidate in BOSS_IMG_CANDIDATES:
+            try:
+                gql(gym_extra, name_extra + candidate)
+            except Exception:
+                continue
+            img_extra = candidate
+            break
+        log.info("schema: boss image fields %s", img_extra or "(none — will derive from name)")
+
+        _active_gym = gym_extra
+        _active_raid = name_extra + [f for f in img_extra if f not in name_extra]
+        return _active_gym, _active_raid
 
 
 def fetch_gyms() -> tuple[list[dict], Any]:
@@ -671,9 +723,8 @@ def poll_once() -> dict:
         now = datetime.now(timezone.utc)
         tier, tier_text = tier_label(raid.get("rating"))
         boss = extract_boss(raid)
-        icon = img_url("icon", raid.get("eggImageUrl") or "", "png")
 
-        key = f"{gym['id'] or gym['name']}:{hatch_iso}"
+        key = f"{gym["id"] or gym["name"]}:{hatch_iso}"
         record = seen.setdefault(key, {"egg": False, "hatch": False})
 
         if hatch > now and not record["egg"]:
@@ -684,18 +735,22 @@ def poll_once() -> dict:
                     f"Hatches at {hhmm(hatch)}, {human_gap(hatch - now)} from now."
                 )
                 push(f"Egg reported — {gym['name']}", body,
-                     "high" if tier >= 5 else "default", ["egg"], banner, icon)
+                     "high" if tier >= 5 else "default", ["egg"],
+                     banner, img_url("icon", raid.get("eggImageUrl") or "", "png"))
                 result["events"].append("egg")
 
         if hatch <= now and not record["hatch"]:
             record["hatch"] = True
             if within_active_hours():
                 if not boss:
-                    boss = species_from_url(extract_boss_image(raid) or raid.get("eggImageUrl") or "")
+                    boss = species_from_url(raid.get("eggImageUrl") or "")
                 species = boss or f"an unidentified {tier_text} boss"
                 ends = hatch + timedelta(minutes=RAID_LENGTH_MIN)
                 body = f"The {tier_text} egg hatched into {species}. Raid ends {hhmm(ends)}."
-                card = img_url("boss", extract_boss_image(raid), "jpg") or banner
+                boss_img = extract_boss_image(raid, boss)
+                result["boss_image"] = boss_img or None
+                card = img_url("boss", boss_img, "jpg") or banner
+                icon = img_url("icon", boss_img, "png") or img_url("icon", raid.get("eggImageUrl") or "", "png")
                 push(f"Hatched: {boss or 'boss'} — {gym['name']}", body, "high",
                      ["crossed_swords"], card, icon)
                 result["events"].append("hatch")
@@ -742,6 +797,11 @@ def keepalive() -> None:
 @app.get("/")
 @app.get("/healthz")
 def healthz():
+    if _active_gym is None or _active_raid is None:
+        try:
+            probe_schema()
+        except Exception:
+            pass
     return jsonify(
         ok=True,
         gym=GYM_ID,
@@ -786,19 +846,22 @@ def test_notifications():
         return jsonify(error="Unauthorized"), 401
 
     gyms, _ = fetch_gyms()
-    gym = pick_target(gyms) or {"id": GYM_ID, "name": GYM_NAME or "Test Gym", "image": ""}
-    sprite = ((gym.get("raid") or {}).get("eggImageUrl")) or ""
+    gym = pick_target(gyms) or {"id": GYM_ID, "name": GYM_NAME or "Test Gym", "image": "", "raid": {}}
+    raid = gym.get("raid") or {}
+    boss = extract_boss(raid) or "Dialga"
+    boss_img = extract_boss_image(raid, boss)
     banner = img_url("gym", gym.get("image") or "", "jpg")
-    icon = img_url("icon", sprite, "png")
-    card = img_url("boss", extract_boss_image(gym.get("raid") or {}), "jpg") or banner
+    icon = img_url("icon", raid.get("eggImageUrl") or "", "png")
+    card = img_url("boss", boss_img, "jpg") or banner
 
     push(f"Egg reported — {gym['name']}",
          "A 5-star egg has appeared. Hatches at 13:15, 20 min from now.\n[SIMULATED]",
          "high", ["egg"], banner, icon)
-    push(f"Hatched: Mewtwo — {gym['name']}",
-         "The 5-star egg hatched into Mewtwo. Raid ends 13:45.\n[SIMULATED]",
-         "high", ["crossed_swords"], card, icon)
-    return jsonify(ok=True, simulated=True, banner=bool(banner), card=bool(card), icon=bool(icon))
+    push(f"Hatched: {boss} — {gym['name']}",
+         f"The 5-star egg hatched into {boss}. Raid ends 13:45.\n[SIMULATED]",
+         "high", ["crossed_swords"], card, img_url("icon", boss_img, "png") or icon)
+    return jsonify(ok=True, simulated=True, boss=boss, boss_img=boss_img or None,
+                   banner=bool(banner), card=bool(card))
 
 
 @app.get("/test")
