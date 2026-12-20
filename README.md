@@ -1,8 +1,8 @@
 # gym-watch
 
 Polls the Pokemon GO map API for one gym and alerts when an egg spawns and
-again when it hatches. Authenticated ntfy is the primary channel; email is
-attempted immediately if ntfy fails.
+again when it hatches. Authenticated ntfy is the primary channel; Resend email
+via HTTPS is attempted immediately if ntfy fails.
 
 ## Deploy on Render
 
@@ -15,7 +15,7 @@ attempted immediately if ntfy fails.
    Set RESEND_API_KEY, RESEND_FROM, and MAIL_TO in Render so email can act as
    the immediate HTTPS fallback if ntfy returns an error or is rate-limited.
 5. Open `https://<your-app>.onrender.com/test`. It returns success only when
-   ntfy or ntfy or Resend accepts the test alert.
+   ntfy or Resend accepts the test alert.
 6. Use `/check` to poll once by hand and inspect the latest result.
 
 ## Environment variables
