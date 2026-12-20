@@ -20,3 +20,5 @@ services:
         value: "e8b775fba8839f09231229769712768"
       - key: POLL_SECONDS
         value: "60"
+      - key: RAID_LENGTH_MIN
+        value: "30"
