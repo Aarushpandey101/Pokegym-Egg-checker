@@ -3,7 +3,7 @@ services:
     name: gym-watch
     runtime: python
     plan: free
-    region: singapore
+    region: frankfurt
     buildCommand: pip install -r requirements.txt
     startCommand: gunicorn -w 1 --threads 8 --timeout 120 -b 0.0.0.0:$PORT app:app
     healthCheckPath: /healthz
