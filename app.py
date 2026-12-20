@@ -572,13 +572,14 @@ def build_query(gym_extra: list[str], raid_extra: list[str]) -> str:
     g = (" " + " ".join(gym_extra)) if gym_extra else ""
     r = (" " + " ".join(raid_extra)) if raid_extra else ""
     return (
-        "query GymWatch($input: RealityChannelMapObjectsInLatLngBoundsInput!) {"
-        " realityChannelMapObjectsInLatLngBounds(input: $input) {"
-        f" pgoGym {{ name location {{ latitude longitude }}{g}"
-        f" raid {{ rating hatchTime eggImageUrl{r} }} }} }}"
+        "query GymWatch($input: RealityChannelMapObjectsInLatLngBoundsInput!) {\\n"
+        " realityChannelMapObjectsInLatLngBounds(input: $input) {\\n"
+        f"  pgoGym {{ name location {{ latitude longitude }}{g}\\n"
+        f"   raid {{ rating hatchTime eggImageUrl{r} }}\\n"
+        "  }\\n"
+        " }\\n"
+        "}"
     )
-
-
 def gql(gym_extra: list[str], raid_extra: list[str]) -> dict:
     payload = {
         "sources": [{"name": "PGO", "dropTypes": ["PGO_GYM"]}],
