@@ -724,7 +724,7 @@ def poll_once() -> dict:
         tier, tier_text = tier_label(raid.get("rating"))
         boss = extract_boss(raid)
 
-        key = f"{gym["id"] or gym["name"]}:{hatch_iso}"
+        key = f"{gym['id'] or gym['name']}:{hatch_iso}"
         record = seen.setdefault(key, {"egg": False, "hatch": False})
 
         if hatch > now and not record["egg"]:
