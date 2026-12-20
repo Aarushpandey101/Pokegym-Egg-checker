@@ -486,7 +486,7 @@ def push_email(title: str, body: str, banner: str = "") -> None:
         "from": RESEND_FROM,
         "to": [MAIL_TO],
         "subject": title,
-        "text": f"{body}\\n\\n{MAP_LINK}",
+        "text": f"{body}\n\n{MAP_LINK}",
     }
     if banner:
         try:
@@ -512,7 +512,7 @@ def push(title: str, body: str, priority: str = "default", tags: list[str] | Non
          banner: str = "", icon: str = "") -> bool:
     """Try authenticated ntfy first, then Resend immediately; never queue stale alerts."""
     if DRY_RUN:
-        log.info("[dry-run] %s | %s | img=%s", title, body.replace("\\n", " / "), bool(banner or icon))
+        log.info("[dry-run] %s | %s | img=%s", title, body.replace("\n", " / "), bool(banner or icon))
         return True
 
     if NTFY_TOPIC and NTFY_TOKEN:
