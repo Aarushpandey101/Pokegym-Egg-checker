@@ -146,6 +146,8 @@ BOSS_IMG_PATHS = [
 _active_gym: list[str] | None = None
 _active_raid: list[str] | None = None
 _probe_lock = threading.Lock()
+_background_start_lock = threading.Lock()
+_background_started = False
 
 # --------------------------------------------------------------------- state
 _lock = threading.Lock()
@@ -795,15 +797,27 @@ def keepalive() -> None:
             log.warning("keepalive failed: %s", exc)
 
 
+def start_background_tasks() -> None:
+    """Start background services once, after the web app receives its first request."""
+    global _background_started
+    with _background_start_lock:
+        if _background_started:
+            return
+        _background_started = True
+        threading.Thread(target=poller, name="gym-poller", daemon=True).start()
+        threading.Thread(target=keepalive, name="keepalive", daemon=True).start()
+
+
+@app.before_request
+def ensure_background_tasks():
+    start_background_tasks()
+
+
 # --------------------------------------------------------------------- routes
 @app.get("/")
 @app.get("/healthz")
 def healthz():
-    if _active_gym is None or _active_raid is None:
-        try:
-            probe_schema()
-        except Exception:
-            pass
+    # Keep platform health checks fast and independent of external API availability.
     return jsonify(
         ok=True,
         gym=GYM_ID,
@@ -873,5 +887,3 @@ def test_push():
 
 
 load_state()
-threading.Thread(target=poller, daemon=True).start()
-threading.Thread(target=keepalive, daemon=True).start()
