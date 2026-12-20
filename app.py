@@ -65,6 +65,8 @@ TEST_NOTIFICATION_TOKEN = os.getenv("TEST_NOTIFICATION_TOKEN", "").strip()
 
 MAP_LINK = f"https://pokemongo.com/map?lat={TARGET_LAT}&lng={TARGET_LNG}&z=18"
 
+PRIORITIES = {"min": 1, "low": 2, "default": 3, "high": 4, "urgent": 5}
+
 app = Flask(__name__)
 
 # --------------------------------------------------------------------- schema probing
@@ -175,6 +177,19 @@ def human_gap(delta: timedelta) -> str:
     return f"{total // 60} h {total % 60} min"
 
 
+def ascii_safe(value: str) -> str:
+    """HTTP headers are latin-1; fold anything the wire can't carry."""
+    folded = (
+        value.replace("\u2014", "-")
+        .replace("\u2013", "-")
+        .replace("\u2018", "'")
+        .replace("\u2019", "'")
+        .replace("\u201c", '"')
+        .replace("\u201d", '"')
+    )
+    return folded.encode("latin-1", "replace").decode("latin-1")
+
+
 def tier_label(rating: str | None) -> tuple[int, str, str]:
     """Campfire encodes tiers oddly: 6 = Mega 4*, 7 = Mega 6*, >10 = Shadow."""
     try:
@@ -228,26 +243,48 @@ def extract_boss(raid: dict) -> str:
 
 
 # --------------------------------------------------------------------- push
-def push(title: str, body: str, priority: str = "default") -> None:
+def push_ntfy(title: str, body: str, priority: str, tags: list[str] | None) -> None:
+    """JSON publish — UTF-8 clean, no header encoding to worry about."""
+    payload = {
+        "topic": NTFY_TOPIC,
+        "title": title,
+        "message": body,
+        "priority": PRIORITIES.get(priority, 3),
+        "click": MAP_LINK,
+    }
+    if tags:
+        payload["tags"] = tags
+
+    resp = requests.post(f"{NTFY_SERVER}/", json=payload, timeout=15)
+    if resp.status_code >= 400:
+        # Fall back to the header style with an ASCII-folded title.
+        legacy = requests.post(
+            f"{NTFY_SERVER}/{NTFY_TOPIC}",
+            data=body.encode("utf-8"),
+            headers={"Title": ascii_safe(title), "Priority": str(PRIORITIES.get(priority, 3)), "Click": MAP_LINK},
+            timeout=15,
+        )
+        legacy.raise_for_status()
+
+
+def push(title: str, body: str, priority: str = "default", tags: list[str] | None = None) -> None:
     if DRY_RUN:
         log.info("[dry-run] %s | %s", title, body.replace("\n", " / "))
         return
 
-    delivered = []
+    attempted: list[str] = []
+    delivered: list[str] = []
 
     if NTFY_TOPIC:
+        attempted.append("ntfy")
         try:
-            requests.post(
-                f"{NTFY_SERVER}/{NTFY_TOPIC}",
-                data=body.encode(),
-                headers={"Title": title, "Priority": priority, "Click": MAP_LINK},
-                timeout=15,
-            )
+            push_ntfy(title, body, priority, tags)
             delivered.append("ntfy")
         except Exception as exc:
             log.warning("ntfy push failed: %s", exc)
 
     if TELEGRAM_TOKEN and TELEGRAM_CHAT_ID:
+        attempted.append("telegram")
         try:
             requests.post(
                 f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
@@ -257,14 +294,15 @@ def push(title: str, body: str, priority: str = "default") -> None:
                     "disable_web_page_preview": True,
                 },
                 timeout=15,
-            )
+            ).raise_for_status()
             delivered.append("telegram")
         except Exception as exc:
             log.warning("telegram push failed: %s", exc)
 
     if SMTP_HOST and MAIL_TO and SMTP_USER:
+        attempted.append("email")
         try:
-            msg = MIMEText(f"{body}\n\n{MAP_LINK}")
+            msg = MIMEText(f"{body}\n\n{MAP_LINK}", "plain", "utf-8")
             msg["Subject"] = title
             msg["From"] = SMTP_USER
             msg["To"] = MAIL_TO
@@ -281,18 +319,19 @@ def push(title: str, body: str, priority: str = "default") -> None:
             log.warning("email push failed: %s", exc)
 
     if WEBHOOK_URL:
+        attempted.append("webhook")
         try:
             requests.post(
-                WEBHOOK_URL,
-                json={"title": title, "body": body, "url": MAP_LINK},
-                timeout=15,
-            )
+                WEBHOOK_URL, json={"title": title, "body": body, "url": MAP_LINK}, timeout=15
+            ).raise_for_status()
             delivered.append("webhook")
         except Exception as exc:
             log.warning("webhook push failed: %s", exc)
 
     if delivered:
         log.info("pushed via %s: %s", ",".join(delivered), title)
+    elif attempted:
+        log.warning("all push channels failed (%s): %s", ",".join(attempted), title)
     else:
         log.warning("no push channel configured — dropped: %s", title)
 
@@ -441,7 +480,12 @@ def poll_once() -> dict:
                     f"Gym: {gym['name']}\n\n"
                     f"Tap to open the map."
                 )
-                push(f"Egg reported — {gym['name']}", body, "high" if tier >= 5 else "default")
+                push(
+                    f"Egg reported — {gym['name']}",
+                    body,
+                    "high" if tier >= 5 else "default",
+                    ["egg"],
+                )
                 result["events"].append("egg")
 
         if hatch <= now and not record["hatch"]:
@@ -459,7 +503,7 @@ def poll_once() -> dict:
                     + f"Gym: {gym['name']}\n\n"
                     f"Tap to open the map."
                 )
-                push(f"Hatched: {boss or 'boss'} — {gym['name']}", body, "high")
+                push(f"Hatched: {boss or 'boss'} — {gym['name']}", body, "high", ["crossed_swords"])
                 result["events"].append("hatch")
 
         cutoff = now - timedelta(hours=3)
@@ -553,6 +597,7 @@ def test_notifications():
         "Tap to open the map.\n\n"
         "[SIMULATED TEST — not a real raid]",
         "high",
+        ["egg"],
     )
     push(
         "Hatched: Mewtwo — Test Gym",
@@ -562,6 +607,7 @@ def test_notifications():
         "Tap to open the map.\n\n"
         "[SIMULATED TEST — not a real raid]",
         "high",
+        ["crossed_swords"],
     )
     return jsonify(ok=True, sent=["egg", "hatch"], simulated=True)
 
