@@ -850,10 +850,10 @@ def test_notifications():
     card = img_url("boss", boss_img, "jpg") or banner
 
     egg_ok = push(f"Egg reported — {gym['name']}",
-                   "A 5-star egg has appeared. Hatches at 13:15, 20 min from now.\\n[SIMULATED]",
+                   "A 5-star egg has appeared. Hatches at 13:15, 20 min from now.\n[SIMULATED]",
                    "high", ["egg"], banner, icon)
     hatch_ok = push(f"Hatched: {boss} — {gym['name']}",
-                    f"The 5-star egg hatched into {boss}. Raid ends 13:45.\\n[SIMULATED]",
+                    f"The 5-star egg hatched into {boss}. Raid ends 13:45.\n[SIMULATED]",
                     "high", ["crossed_swords"], card, img_url("icon", boss_img, "png") or icon)
     return jsonify(ok=egg_ok and hatch_ok, simulated=True, delivered={"egg": egg_ok, "hatch": hatch_ok},
                    boss=boss, boss_img=boss_img or None, banner=bool(banner), card=bool(card)),
