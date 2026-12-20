@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: gym-watch
+    runtime: python
+    plan: free
+    region: singapore
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn -w 1 --threads 8 --timeout 120 -b 0.0.0.0:$PORT app:app
+    healthCheckPath: /healthz
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.11.9"
+      - key: NTFY_TOPIC
+        sync: false
+      - key: TARGET_LAT
+        value: "13.043572"
+      - key: TARGET_LNG
+        value: "77.6999"
+      - key: GYM_ID
+        value: "e8b775fba8839f09231229769712768"
+      - key: POLL_SECONDS
+        value: "60"
