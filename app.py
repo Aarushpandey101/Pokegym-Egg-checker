@@ -1,8 +1,8 @@
 """
-gym-watch — watches one Pokemon GO gym and pushes egg / hatch alerts.
+gym-watch — watches one Pokemon GO gym and pushes time-sensitive egg / hatch alerts.
 
-Pushes via ntfy, Telegram, email or a generic webhook. Runs a background
-poller plus a tiny HTTP surface so it survives on Render's free web tier.
+Uses authenticated ntfy as primary delivery and email as immediate fallback.
+Alerts are retried only by the normal poll cycle while the game event is active.
 """
 
 from __future__ import annotations
@@ -57,9 +57,7 @@ STATE_FILE = os.getenv("STATE_FILE", "state.json")
 
 NTFY_SERVER = os.getenv("NTFY_SERVER", "https://ntfy.sh").rstrip("/")
 NTFY_TOPIC = os.getenv("NTFY_TOPIC", "").strip()
-
-TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+NTFY_TOKEN = os.getenv("NTFY_TOKEN", "").strip()
 
 SMTP_HOST = os.getenv("SMTP_HOST", "").strip()
 SMTP_PORT = int(os.getenv("SMTP_PORT", "465"))
@@ -226,15 +224,6 @@ def human_gap(delta: timedelta) -> str:
     if total < 60:
         return f"{total} min"
     return f"{total // 60} h {total % 60} min"
-
-
-def ascii_safe(value: str) -> str:
-    folded = (
-        value.replace("\u2014", "-").replace("\u2013", "-")
-        .replace("\u2018", "'").replace("\u2019", "'")
-        .replace("\u201c", '"').replace("\u201d", '"')
-    )
-    return folded.encode("latin-1", "replace").decode("latin-1")
 
 
 def tier_label(rating: str | None) -> tuple[int, str]:
@@ -472,101 +461,78 @@ def push_ntfy(title: str, body: str, priority: str, tags: list[str] | None,
     if icon:
         payload["icon"] = icon
 
-    resp = requests.post(f"{NTFY_SERVER}/", json=payload, timeout=15)
-    if resp.status_code >= 400:
-        headers = {"Title": ascii_safe(title), "Priority": str(PRIORITIES.get(priority, 3)), "Click": MAP_LINK}
-        if banner:
-            headers["Attach"] = banner
-        if icon:
-            headers["Icon"] = icon
-        legacy = requests.post(f"{NTFY_SERVER}/{NTFY_TOPIC}", data=body.encode("utf-8"),
-                               headers=headers, timeout=15)
-        legacy.raise_for_status()
+    headers = {"Authorization": f"Bearer {NTFY_TOKEN}"}
+    resp = requests.post(f"{NTFY_SERVER}/", json=payload, headers=headers, timeout=15)
+    if resp.status_code == 429:
+        retry_after = resp.headers.get("Retry-After", "unspecified")
+        raise requests.HTTPError(f"ntfy rate-limited (429; Retry-After={retry_after})", response=resp)
+    resp.raise_for_status()
+
+
+def push_email(title: str, body: str, banner: str = "") -> None:
+    if not (SMTP_HOST and MAIL_TO and SMTP_USER and SMTP_PASS):
+        raise RuntimeError("email backup is not fully configured")
+
+    msg = MIMEMultipart()
+    msg["Subject"] = title
+    msg["From"] = SMTP_USER
+    msg["To"] = MAIL_TO
+    msg.attach(MIMEText(f"{body}\n\n{MAP_LINK}", "plain", "utf-8"))
+    if banner:
+        try:
+            img = MIMEImage(_fetch_bytes(banner), _subtype="jpeg")
+            img.add_header("Content-Disposition", "inline", filename="gym.jpg")
+            msg.attach(img)
+        except Exception as exc:
+            log.warning("email image skipped: %s", exc)
+
+    server = None
+    try:
+        if SMTP_PORT == 465:
+            server = smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=20)
+        else:
+            server = smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=20)
+            server.starttls()
+        server.login(SMTP_USER, SMTP_PASS)
+        server.sendmail(SMTP_USER, [MAIL_TO], msg.as_string())
+    finally:
+        if server is not None:
+            try:
+                server.quit()
+            except Exception:
+                pass
 
 
 def push(title: str, body: str, priority: str = "default", tags: list[str] | None = None,
-         banner: str = "", icon: str = "") -> None:
+         banner: str = "", icon: str = "") -> bool:
+    """Try authenticated ntfy first, then email immediately; never queue stale alerts."""
     if DRY_RUN:
         log.info("[dry-run] %s | %s | img=%s", title, body.replace("\n", " / "), bool(banner or icon))
-        return
+        return True
 
-    attempted: list[str] = []
-    delivered: list[str] = []
-
-    if NTFY_TOPIC:
-        attempted.append("ntfy")
+    if NTFY_TOPIC and NTFY_TOKEN:
         try:
             push_ntfy(title, body, priority, tags, banner, icon)
-            delivered.append("ntfy")
+            log.info("ntfy accepted alert: %s", title)
+            return True
         except Exception as exc:
-            log.warning("ntfy push failed: %s", exc)
+            log.warning("ntfy delivery failed; trying email fallback: %s", exc)
+    elif NTFY_TOPIC:
+        log.error("ntfy topic configured but NTFY_TOKEN is missing; using email fallback")
 
-    if TELEGRAM_TOKEN and TELEGRAM_CHAT_ID:
-        attempted.append("telegram")
+    if SMTP_HOST and MAIL_TO and SMTP_USER and SMTP_PASS:
         try:
-            if banner:
-                resp = requests.post(
-                    f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendPhoto",
-                    json={"chat_id": TELEGRAM_CHAT_ID, "photo": banner, "caption": f"{title}\n\n{body}"},
-                    timeout=20,
-                )
-            else:
-                resp = requests.post(
-                    f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
-                    json={"chat_id": TELEGRAM_CHAT_ID, "text": f"{title}\n\n{body}\n\n{MAP_LINK}",
-                          "disable_web_page_preview": True},
-                    timeout=15,
-                )
-            resp.raise_for_status()
-            delivered.append("telegram")
+            push_email(title, body, banner)
+            log.info("email accepted alert: %s", title)
+            return True
         except Exception as exc:
-            log.warning("telegram push failed: %s", exc)
+            log.warning("email fallback failed: %s", exc)
 
-    if SMTP_HOST and MAIL_TO and SMTP_USER:
-        attempted.append("email")
-        try:
-            msg = MIMEMultipart()
-            msg["Subject"] = title
-            msg["From"] = SMTP_USER
-            msg["To"] = MAIL_TO
-            msg.attach(MIMEText(f"{body}\n\n{MAP_LINK}", "plain", "utf-8"))
-            if banner:
-                try:
-                    img = MIMEImage(_fetch_bytes(banner), _subtype="jpeg")
-                    img.add_header("Content-Disposition", "inline", filename="gym.jpg")
-                    msg.attach(img)
-                except Exception as exc:
-                    log.warning("email image failed: %s", exc)
-            if SMTP_PORT == 465:
-                server = smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=20)
-            else:
-                server = smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=20)
-                server.starttls()
-            server.login(SMTP_USER, SMTP_PASS)
-            server.sendmail(SMTP_USER, [MAIL_TO], msg.as_string())
-            server.quit()
-            delivered.append("email")
-        except Exception as exc:
-            log.warning("email push failed: %s", exc)
-
-    if WEBHOOK_URL:
-        attempted.append("webhook")
-        try:
-            requests.post(
-                WEBHOOK_URL,
-                json={"title": title, "body": body, "url": MAP_LINK, "image": banner, "icon": icon},
-                timeout=15,
-            ).raise_for_status()
-            delivered.append("webhook")
-        except Exception as exc:
-            log.warning("webhook push failed: %s", exc)
-
-    if delivered:
-        log.info("pushed via %s: %s", ",".join(delivered), title)
-    elif attempted:
-        log.warning("all push channels failed (%s): %s", ",".join(attempted), title)
+    if not NTFY_TOPIC and not SMTP_HOST:
+        log.error("no notification channel configured: %s", title)
     else:
-        log.warning("no push channel configured — dropped: %s", title)
+        log.error("all configured notification channels failed: %s", title)
+    return False
 
 
 # --------------------------------------------------------------------- fetch
@@ -730,34 +696,48 @@ def poll_once() -> dict:
         key = f"{gym['id'] or gym['name']}:{hatch_iso}"
         record = seen.setdefault(key, {"egg": False, "hatch": False})
 
-        if hatch > now and not record["egg"]:
-            record["egg"] = True
-            if tier >= MIN_TIER and within_active_hours():
+        # Egg alerts are useful only until hatch time. If an attempted alert
+        # failed, the next normal poll retries it; nothing is queued past hatch.
+        if hatch > now and not record["egg"] and not record.get("egg_expired"):
+            if tier < MIN_TIER or not within_active_hours():
+                record["egg"] = True  # intentionally suppressed by configured policy
+            else:
                 body = (
                     f"A {tier_text} egg has appeared. "
                     f"Hatches at {hhmm(hatch)}, {human_gap(hatch - now)} from now."
                 )
-                push(f"Egg reported — {gym['name']}", body,
-                     "high" if tier >= 5 else "default", ["egg"],
-                     banner, img_url("icon", raid.get("eggImageUrl") or "", "png"))
-                result["events"].append("egg")
+                sent = push(f"Egg reported — {gym['name']}", body,
+                            "high" if tier >= 5 else "default", ["egg"],
+                            banner, img_url("icon", raid.get("eggImageUrl") or "", "png"))
+                if sent:
+                    record["egg"] = True
+                    result["events"].append("egg")
+        elif hatch <= now and not record["egg"]:
+            record["egg_expired"] = True
 
-        if hatch <= now and not record["hatch"]:
-            record["hatch"] = True
-            if within_active_hours():
+        # Hatch alerts expire at raid end. Retry only on subsequent poll cycles
+        # while the raid is still active; never emit a late hatch notification.
+        ends = hatch + timedelta(minutes=RAID_LENGTH_MIN)
+        if hatch <= now < ends and not record["hatch"] and not record.get("hatch_expired"):
+            if not within_active_hours():
+                record["hatch"] = True  # intentionally suppressed by configured policy
+            else:
                 if not boss:
                     boss = species_from_url(raid.get("eggImageUrl") or "")
                 species = boss or f"an unidentified {tier_text} boss"
-                ends = hatch + timedelta(minutes=RAID_LENGTH_MIN)
                 body = f"The {tier_text} egg hatched into {species}. Raid ends {hhmm(ends)}."
                 boss_img = extract_boss_image(raid, boss)
                 result["boss_image"] = boss_img or None
                 card = img_url("boss", boss_img, "jpg") or banner
                 icon = img_url("icon", boss_img, "png") or img_url("icon", raid.get("eggImageUrl") or "", "png")
                 display_boss = f"Shadow {boss}" if boss and tier_text.startswith("Shadow") else boss
-                push(f"Hatched: {display_boss or 'boss'} — {gym['name']}", body, "high",
-                     ["crossed_swords"], card, icon)
-                result["events"].append("hatch")
+                sent = push(f"Hatched: {display_boss or 'boss'} — {gym['name']}", body, "high",
+                            ["crossed_swords"], card, icon)
+                if sent:
+                    record["hatch"] = True
+                    result["events"].append("hatch")
+        elif now >= ends and not record["hatch"]:
+            record["hatch_expired"] = True
 
         cutoff = now - timedelta(hours=3)
         for k in list(seen):
@@ -827,10 +807,9 @@ def healthz():
         images=IMAGES,
         base=base_url() or None,
         channels={
-            "ntfy": bool(NTFY_TOPIC),
-            "telegram": bool(TELEGRAM_TOKEN and TELEGRAM_CHAT_ID),
-            "email": bool(SMTP_HOST and MAIL_TO),
-            "webhook": bool(WEBHOOK_URL),
+            "ntfy": bool(NTFY_TOPIC and NTFY_TOKEN),
+            "ntfy_authenticated": bool(NTFY_TOPIC and NTFY_TOKEN),
+            "email": bool(SMTP_HOST and MAIL_TO and SMTP_USER and SMTP_PASS),
         },
         last=_state.get("last"),
         last_error=_state.get("last_error"),
@@ -870,20 +849,28 @@ def test_notifications():
     icon = img_url("icon", raid.get("eggImageUrl") or "", "png")
     card = img_url("boss", boss_img, "jpg") or banner
 
-    push(f"Egg reported — {gym['name']}",
-         "A 5-star egg has appeared. Hatches at 13:15, 20 min from now.\n[SIMULATED]",
-         "high", ["egg"], banner, icon)
-    push(f"Hatched: {boss} — {gym['name']}",
-         f"The 5-star egg hatched into {boss}. Raid ends 13:45.\n[SIMULATED]",
-         "high", ["crossed_swords"], card, img_url("icon", boss_img, "png") or icon)
-    return jsonify(ok=True, simulated=True, boss=boss, boss_img=boss_img or None,
-                   banner=bool(banner), card=bool(card))
+    egg_ok = push(f"Egg reported — {gym['name']}",
+                   "A 5-star egg has appeared. Hatches at 13:15, 20 min from now.\n[SIMULATED]",
+                   "high", ["egg"], banner, icon)
+    hatch_ok = push(f"Hatched: {boss} — {gym['name']}",
+                    f"The 5-star egg hatched into {boss}. Raid ends 13:45.\n[SIMULATED]",
+                    "high", ["crossed_swords"], card, img_url("icon", boss_img, "png") or icon)
+    return (
+        jsonify(ok=egg_ok and hatch_ok, simulated=True, delivered={"egg": egg_ok, "hatch": hatch_ok},
+                boss=boss, boss_img=boss_img or None, banner=bool(banner), card=bool(card)),
+        200 if egg_ok and hatch_ok else 502,
+    )
 
 
 @app.get("/test")
 def test_push():
-    push("Test alert", "gym-watch is connected and can reach your phone.", "default")
-    return jsonify(ok=True, dry_run=DRY_RUN)
+    delivered = push("Test alert", "gym-watch test: ntfy primary and email fallback are configured.", "default")
+    return (
+        jsonify(ok=delivered, dry_run=DRY_RUN,
+                channels={"ntfy_authenticated": bool(NTFY_TOPIC and NTFY_TOKEN),
+                          "email": bool(SMTP_HOST and MAIL_TO and SMTP_USER and SMTP_PASS)}),
+        200 if delivered else 502,
+    )
 
 
 load_state()
