@@ -1,10 +1,8 @@
-
 """
-gym-watch — polls the Pokemon GO map GraphQL API for one specific gym and
-pushes egg / hatch alerts to your phone.
+gym-watch — watches one Pokemon GO gym and pushes egg / hatch alerts.
 
-Runs a background poller + a tiny HTTP surface so it can live on Render's
-free web tier (a self-ping keeps the instance awake).
+Pushes via ntfy, Telegram, email or a generic webhook. Runs a background
+poller plus a tiny HTTP surface so it survives on Render's free web tier.
 """
 
 from __future__ import annotations
@@ -13,6 +11,7 @@ import json
 import logging
 import math
 import os
+import re
 import smtplib
 import threading
 import time
@@ -21,7 +20,7 @@ from email.mime.text import MIMEText
 from typing import Any
 
 import requests
-from flask import Flask, jsonify
+from flask import Flask, jsonify, request
 
 # --------------------------------------------------------------------- config
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -35,14 +34,16 @@ TARGET_LNG = float(os.getenv("TARGET_LNG", "77.6999"))
 GYM_ID = os.getenv("GYM_ID", "e8b775fba8839f09231229769712768")
 GYM_NAME = os.getenv("GYM_NAME", "").strip()
 
-RADIUS_M = int(os.getenv("RADIUS_M", "300"))        # bbox half-width around the gym
-MAX_MATCH_M = int(os.getenv("MAX_MATCH_M", "150"))  # how close a gym must be to count
+RADIUS_M = int(os.getenv("RADIUS_M", "300"))
+MAX_MATCH_M = int(os.getenv("MAX_MATCH_M", "150"))
 POLL_SECONDS = int(os.getenv("POLL_SECONDS", "60"))
+RAID_LENGTH_MIN = int(os.getenv("RAID_LENGTH_MIN", "30"))
 
-TZ_OFFSET_MIN = int(os.getenv("TZ_OFFSET_MIN", "330"))  # IST
+TZ_OFFSET_MIN = int(os.getenv("TZ_OFFSET_MIN", "330"))
 ACTIVE_START_H = int(os.getenv("ACTIVE_START_HOUR", "5"))
 ACTIVE_END_H = int(os.getenv("ACTIVE_END_HOUR", "23"))
-MIN_TIER = int(os.getenv("MIN_TIER", "1"))          # ignore eggs below this tier
+MIN_TIER = int(os.getenv("MIN_TIER", "1"))
+DRY_RUN = os.getenv("DRY_RUN", "").lower() in ("1", "true", "yes")
 
 STATE_FILE = os.getenv("STATE_FILE", "state.json")
 
@@ -60,46 +61,45 @@ MAIL_TO = os.getenv("MAIL_TO", "").strip()
 
 WEBHOOK_URL = os.getenv("WEBHOOK_URL", "").strip()
 
-MAP_LINK = (
-    "https://pokemongo.com/map"
-    f"?lat={TARGET_LAT}&lng={TARGET_LNG}&z=18"
-)
+MAP_LINK = f"https://pokemongo.com/map?lat={TARGET_LAT}&lng={TARGET_LNG}&z=18"
 
 app = Flask(__name__)
 
-# --------------------------------------------------------------------- queries
-# Rich query first: fortId pins the exact gym, raidBoss gives the hatched species.
-RICH_QUERY = """
-query GymWatch($input: RealityChannelMapObjectsInLatLngBoundsInput!) {
-  realityChannelMapObjectsInLatLngBounds(input: $input) {
-    pgoGym {
-      fortId
-      name
-      location { latitude longitude }
-      raid { rating hatchTime eggImageUrl raidBoss { name } }
-    }
-  }
-}
-"""
+# --------------------------------------------------------------------- schema probing
+# The boss field name is not documented and has changed before. Try candidates
+# in order at boot, keep the first the API accepts, and extract generically.
+CANDIDATES: list[list[str]] = [
+    ["fortId", "raidBoss { name }"],
+    ["fortId", "raidBoss { pokemonName }"],
+    ["fortId", "pokemon { name }"],
+    ["fortId", "boss { name }"],
+    ["fortId", "raidPokemon { name }"],
+    ["fortId", "raidBossName"],
+    ["fortId", "pokemonName"],
+    ["fortId", "bossName"],
+    ["raidBoss { name }"],
+    ["pokemon { name }"],
+    ["raidBossName"],
+    ["fortId"],
+    [],
+]
 
-# Fallback if any field above is renamed upstream.
-SAFE_QUERY = """
-query GymWatch($input: RealityChannelMapObjectsInLatLngBoundsInput!) {
-  realityChannelMapObjectsInLatLngBounds(input: $input) {
-    pgoGym {
-      name
-      location { latitude longitude }
-      raid { rating hatchTime eggImageUrl }
-    }
-  }
-}
-"""
+BOSS_PATHS = [
+    ("raidBoss", "name"),
+    ("pokemon", "name"),
+    ("boss", "name"),
+    ("raidPokemon", "name"),
+    ("raidBossName", None),
+    ("pokemonName", None),
+    ("bossName", None),
+]
 
-_query_mode = "rich"  # downgraded to "safe" permanently if the rich query 400s
+_active_extra: list[str] | None = None
+_probe_lock = threading.Lock()
 
 # --------------------------------------------------------------------- state
 _lock = threading.Lock()
-_state: dict[str, Any] = {"seen": {}, "last": None, "last_error": None}
+_state: dict[str, Any] = {"seen": {}, "last": None, "last_error": None, "last_raw": None}
 
 
 def load_state() -> None:
@@ -107,17 +107,17 @@ def load_state() -> None:
         with open(STATE_FILE) as fh:
             data = json.load(fh)
         if isinstance(data, dict):
-            _state.update(data)
+            _state.update({k: v for k, v in data.items() if k in ("seen",)})
     except FileNotFoundError:
         pass
-    except Exception as exc:  # corrupt file shouldn't kill the app
+    except Exception as exc:
         log.warning("state load failed: %s", exc)
 
 
 def save_state() -> None:
     try:
         with open(STATE_FILE, "w") as fh:
-            json.dump(_state, fh)
+            json.dump({"seen": _state["seen"]}, fh)
     except Exception as exc:
         log.warning("state save failed: %s", exc)
 
@@ -126,9 +126,10 @@ def save_state() -> None:
 def meters_between(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
     r = 6_371_000
     p1, p2 = math.radians(lat1), math.radians(lat2)
-    dp = p2 - p1
-    dl = math.radians(lng2 - lng1)
-    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    a = (
+        math.sin((p2 - p1) / 2) ** 2
+        + math.cos(p1) * math.cos(p2) * math.sin(math.radians(lng2 - lng1) / 2) ** 2
+    )
     return 2 * r * math.asin(math.sqrt(a))
 
 
@@ -152,31 +153,84 @@ def within_active_hours() -> bool:
     return hour >= ACTIVE_START_H or hour < ACTIVE_END_H
 
 
-def local_clock(iso: str) -> str:
+def parse_ts(iso: str) -> datetime | None:
     try:
-        dt = datetime.fromisoformat(iso.replace("Z", "+00:00"))
-    except ValueError:
-        return "?"
+        return datetime.fromisoformat(iso.replace("Z", "+00:00"))
+    except Exception:
+        return None
+
+
+def hhmm(dt: datetime) -> str:
     return dt.astimezone(timezone(timedelta(minutes=TZ_OFFSET_MIN))).strftime("%H:%M")
 
 
-def tier_label(rating: str | None) -> tuple[int, str]:
+def human_gap(delta: timedelta) -> str:
+    total = int(delta.total_seconds() // 60)
+    if total <= 1:
+        return "under a minute"
+    if total < 60:
+        return f"{total} min"
+    return f"{total // 60} h {total % 60} min"
+
+
+def tier_label(rating: str | None) -> tuple[int, str, str]:
     """Campfire encodes tiers oddly: 6 = Mega 4*, 7 = Mega 6*, >10 = Shadow."""
     try:
         value = int(rating or 0)
     except ValueError:
-        return 0, "unknown tier"
+        return 0, "Unknown-tier", "unknown-tier"
     if value > 10:
-        return value % 10, f"Shadow {value % 10}*"
+        return value % 10, f"Shadow {value % 10}-star", f"shadow-{value % 10}-star"
     if value == 6:
-        return 4, "Mega 4*"
+        return 4, "Mega 4-star", "mega-4-star"
     if value == 7:
-        return 6, "Mega 6*"
-    return value, f"{value}*"
+        return 6, "Mega 6-star", "mega-6-star"
+    return value, f"{value}-star", f"{value}-star"
+
+
+_DEX_CACHE: dict[str, str] = {}
+
+
+def species_from_url(url: str) -> str:
+    """Last resort: some sprite URLs carry the species id or slug."""
+    if not url:
+        return ""
+    tail = url.split("?")[0].rstrip("/").rsplit("/", 1)[-1]
+    tail = re.sub(r"\.(png|jpg|jpeg|webp)$", "", tail, flags=re.I)
+    if not tail or tail.lower().startswith("egg"):
+        return ""
+    if tail.isdigit():
+        if tail in _DEX_CACHE:
+            return _DEX_CACHE[tail]
+        try:
+            resp = requests.get(f"https://pokeapi.co/api/v2/pokemon/{tail}", timeout=10)
+            name = (resp.json().get("name") or "").replace("-", " ").title()
+            if name:
+                _DEX_CACHE[tail] = name
+                return name
+        except Exception:
+            return f"#{tail}"
+    if re.fullmatch(r"[A-Za-z][A-Za-z0-9_\-]*", tail):
+        return tail.replace("_", " ").replace("-", " ").title()
+    return ""
+
+
+def extract_boss(raid: dict) -> str:
+    for key, sub in BOSS_PATHS:
+        value = raid.get(key)
+        if isinstance(value, dict):
+            value = value.get(sub) if sub else None
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
 
 
 # --------------------------------------------------------------------- push
-def push(title: str, body: str, priority: str = "default", tags: str = "") -> None:
+def push(title: str, body: str, priority: str = "default") -> None:
+    if DRY_RUN:
+        log.info("[dry-run] %s | %s", title, body.replace("\n", " / "))
+        return
+
     delivered = []
 
     if NTFY_TOPIC:
@@ -184,12 +238,7 @@ def push(title: str, body: str, priority: str = "default", tags: str = "") -> No
             requests.post(
                 f"{NTFY_SERVER}/{NTFY_TOPIC}",
                 data=body.encode(),
-                headers={
-                    "Title": title,
-                    "Priority": priority,
-                    "Tags": tags,
-                    "Click": MAP_LINK,
-                },
+                headers={"Title": title, "Priority": priority, "Click": MAP_LINK},
                 timeout=15,
             )
             delivered.append("ntfy")
@@ -202,7 +251,7 @@ def push(title: str, body: str, priority: str = "default", tags: str = "") -> No
                 f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
                 json={
                     "chat_id": TELEGRAM_CHAT_ID,
-                    "text": f"{title}\n{body}\n{MAP_LINK}",
+                    "text": f"{title}\n\n{body}\n\n{MAP_LINK}",
                     "disable_web_page_preview": True,
                 },
                 timeout=15,
@@ -243,66 +292,87 @@ def push(title: str, body: str, priority: str = "default", tags: str = "") -> No
     if delivered:
         log.info("pushed via %s: %s", ",".join(delivered), title)
     else:
-        log.warning("no push channel configured — alert dropped: %s", title)
+        log.warning("no push channel configured — dropped: %s", title)
 
 
 # --------------------------------------------------------------------- fetch
-def fetch_gyms() -> list[dict]:
-    global _query_mode
+def build_query(extra: list[str]) -> str:
+    pad = (" " + " ".join(extra)) if extra else ""
+    return (
+        "query GymWatch($input: RealityChannelMapObjectsInLatLngBoundsInput!) {"
+        " realityChannelMapObjectsInLatLngBounds(input: $input) {"
+        " pgoGym { name location { latitude longitude }"
+        f" raid {{ rating hatchTime eggImageUrl{pad} }}"
+        " } } }"
+    )
 
+
+def gql(extra: list[str]) -> dict:
     payload = {
-        "input": {
-            "sources": [{"name": "PGO", "dropTypes": ["PGO_GYM"]}],
-            "realityChannelId": REALITY_CHANNEL_ID,
-            "bounds": bounds_for(TARGET_LAT, TARGET_LNG, RADIUS_M),
-        }
+        "sources": [{"name": "PGO", "dropTypes": ["PGO_GYM"]}],
+        "realityChannelId": REALITY_CHANNEL_ID,
+        "bounds": bounds_for(TARGET_LAT, TARGET_LNG, RADIUS_M),
     }
+    resp = requests.post(
+        GRAPHQL_URL,
+        json={"query": build_query(extra), "variables": {"input": payload}},
+        headers={
+            "content-type": "application/json",
+            "user-agent": "gym-watch/1.1",
+            "origin": "https://pokemongo.com",
+            "referer": "https://pokemongo.com/",
+        },
+        timeout=25,
+    )
+    body = resp.json()
+    if body.get("errors") and not body.get("data"):
+        raise RuntimeError(str(body["errors"])[:300])
+    return body
 
-    order = ["rich", "safe"] if _query_mode == "rich" else ["safe"]
-    last_error = None
 
-    for mode in order:
-        query = RICH_QUERY if mode == "rich" else SAFE_QUERY
-        try:
-            resp = requests.post(
-                GRAPHQL_URL,
-                json={"query": query, "variables": {"input": payload["input"]}},
-                headers={
-                    "content-type": "application/json",
-                    "user-agent": "gym-watch/1.0",
-                    "origin": "https://pokemongo.com",
-                    "referer": "https://pokemongo.com/",
-                },
-                timeout=25,
-            )
-            body = resp.json()
-            if "errors" in body and not body.get("data"):
-                raise RuntimeError(str(body["errors"])[:300])
-            rows = (body.get("data") or {}).get("realityChannelMapObjectsInLatLngBounds") or []
-            if mode == "safe" and _query_mode == "rich":
-                log.info("rich query unavailable, using safe query")
-                _query_mode = "safe"
-            out = []
-            for row in rows:
-                gym = row.get("pgoGym") or {}
-                loc = gym.get("location") or {}
-                if not loc:
-                    continue
-                out.append(
-                    {
-                        "id": gym.get("fortId") or "",
-                        "name": gym.get("name") or "(unnamed gym)",
-                        "lat": loc["latitude"],
-                        "lng": loc["longitude"],
-                        "raid": gym.get("raid"),
-                    }
-                )
-            return out
-        except Exception as exc:
-            last_error = exc
+def probe_schema(force: bool = False) -> list[str]:
+    global _active_extra
+    with _probe_lock:
+        if _active_extra is not None and not force:
+            return _active_extra
+        for candidate in CANDIDATES:
+            try:
+                gql(candidate)
+            except Exception:
+                continue
+            _active_extra = candidate
+            log.info("schema: using extra fields %s", candidate or "(none)")
+            return candidate
+        _active_extra = []
+        log.warning("schema probe exhausted — boss name unavailable")
+        return []
+
+
+def fetch_gyms() -> tuple[list[dict], Any]:
+    extra = probe_schema()
+    try:
+        body = gql(extra)
+    except Exception:
+        extra = probe_schema(force=True)
+        body = gql(extra)
+
+    rows = (body.get("data") or {}).get("realityChannelMapObjectsInLatLngBounds") or []
+    out = []
+    for row in rows:
+        gym = row.get("pgoGym") or {}
+        loc = gym.get("location") or {}
+        if not loc:
             continue
-
-    raise RuntimeError(f"graphql failed: {last_error}")
+        out.append(
+            {
+                "id": gym.get("fortId") or "",
+                "name": gym.get("name") or "Unnamed gym",
+                "lat": loc["latitude"],
+                "lng": loc["longitude"],
+                "raid": gym.get("raid"),
+            }
+        )
+    return out, body
 
 
 def pick_target(gyms: list[dict]) -> dict | None:
@@ -310,13 +380,11 @@ def pick_target(gyms: list[dict]) -> dict | None:
         for gym in gyms:
             if gym["id"] == GYM_ID:
                 return gym
-
     if GYM_NAME:
         for gym in gyms:
             if GYM_NAME.lower() in gym["name"].lower():
                 return gym
-
-    best, best_d = None, MAX_MATCH_M
+    best, best_d = None, float(MAX_MATCH_M)
     for gym in gyms:
         d = meters_between(TARGET_LAT, TARGET_LNG, gym["lat"], gym["lng"])
         if d < best_d:
@@ -326,9 +394,10 @@ def pick_target(gyms: list[dict]) -> dict | None:
 
 # --------------------------------------------------------------------- poll
 def poll_once() -> dict:
-    gyms = fetch_gyms()
+    gyms, raw = fetch_gyms()
     gym = pick_target(gyms)
     result: dict[str, Any] = {"gyms_in_box": len(gyms), "gym": None, "events": []}
+    _state["last_raw"] = raw
 
     if not gym:
         result["note"] = "target gym not in box"
@@ -348,16 +417,15 @@ def poll_once() -> dict:
             return result
 
         hatch_iso = raid.get("hatchTime") or ""
-        try:
-            hatch = datetime.fromisoformat(hatch_iso.replace("Z", "+00:00"))
-        except ValueError:
+        hatch = parse_ts(hatch_iso)
+        if not hatch:
             result["note"] = "unparseable hatchTime"
             _state["last"] = result
             return result
 
         now = datetime.now(timezone.utc)
-        tier, tier_text = tier_label(raid.get("rating"))
-        boss = ((raid.get("raidBoss") or {}).get("name") or "").strip()
+        tier, tier_text, _slug = tier_label(raid.get("rating"))
+        boss = extract_boss(raid)
 
         key = f"{gym['id']}:{hatch_iso}"
         record = seen.setdefault(key, {"egg": False, "hatch": False})
@@ -365,34 +433,38 @@ def poll_once() -> dict:
         if hatch > now and not record["egg"]:
             record["egg"] = True
             if tier >= MIN_TIER and within_active_hours():
-                push(
-                    f"Egg at {gym['name']}",
-                    f"{tier_text} egg, hatches {local_clock(hatch_iso)} ({gym['name']}).",
-                    priority="high" if tier >= 5 else "default",
-                    tags="egg",
+                body = (
+                    f"A {tier_text} raid egg has appeared.\n\n"
+                    f"Hatches at {hhmm(hatch)} ({human_gap(hatch - now)} from now).\n"
+                    f"Gym: {gym['name']}\n\n"
+                    f"Tap to open the map."
                 )
+                push(f"Egg reported — {gym['name']}", body, "high" if tier >= 5 else "default")
                 result["events"].append("egg")
 
         if hatch <= now and not record["hatch"]:
             record["hatch"] = True
             if within_active_hours():
-                who = boss or "boss unknown"
-                push(
-                    f"Hatched at {gym['name']}",
-                    f"{tier_text} raid up: {who}. Ends ~{local_clock(hatch_iso)} +30m.",
-                    priority="high" if tier >= 5 else "default",
-                    tags="hatched",
+                if not boss:
+                    boss = species_from_url(raid.get("eggImageUrl") or "")
+                species = boss or f"an unidentified {tier_text} boss"
+                ends = hatch + timedelta(minutes=RAID_LENGTH_MIN)
+                left = ends - now
+                body = (
+                    f"The {tier_text} egg hatched into {species}.\n\n"
+                    f"Raid ends around {hhmm(ends)}"
+                    + (f" ({human_gap(left)} left).\n" if left.total_seconds() > 0 else ".\n")
+                    + f"Gym: {gym['name']}\n\n"
+                    f"Tap to open the map."
                 )
+                push(f"Hatched: {boss or 'boss'} — {gym['name']}", body, "high")
                 result["events"].append("hatch")
 
-        # drop stale keys so the file doesn't grow forever
         cutoff = now - timedelta(hours=3)
         for k in list(seen):
-            try:
-                if datetime.fromisoformat(k.split(":", 1)[1].replace("Z", "+00:00")) < cutoff:
-                    del seen[k]
-            except Exception:
-                pass
+            ts = parse_ts(k.split(":", 1)[1])
+            if ts and ts < cutoff:
+                del seen[k]
 
         _state["last"] = result
         save_state()
@@ -401,7 +473,8 @@ def poll_once() -> dict:
 
 
 def poller() -> None:
-    log.info("poller started — gym %s @ %.6f,%.6f", GYM_ID or "(by proximity)", TARGET_LAT, TARGET_LNG)
+    log.info("poller up — gym %s @ %.6f,%.6f", GYM_ID or "(proximity)", TARGET_LAT, TARGET_LNG)
+    probe_schema()
     while True:
         try:
             outcome = poll_once()
@@ -416,7 +489,6 @@ def poller() -> None:
 def keepalive() -> None:
     base = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
     if not base:
-        log.info("RENDER_EXTERNAL_URL unset — keepalive disabled")
         return
     while True:
         time.sleep(600)
@@ -434,6 +506,8 @@ def healthz():
         ok=True,
         gym=GYM_ID,
         target=[TARGET_LAT, TARGET_LNG],
+        schema=_active_extra,
+        dry_run=DRY_RUN,
         channels={
             "ntfy": bool(NTFY_TOPIC),
             "telegram": bool(TELEGRAM_TOKEN and TELEGRAM_CHAT_ID),
@@ -448,15 +522,23 @@ def healthz():
 @app.get("/check")
 def check():
     try:
-        return jsonify(poll_once())
+        out = poll_once()
+        if request.args.get("raw"):
+            out["raw"] = _state.get("last_raw")
+        return jsonify(out)
     except Exception as exc:
         return jsonify(error=str(exc)), 500
 
 
+@app.get("/raw")
+def raw():
+    return jsonify(raw=_state.get("last_raw"), schema=_active_extra)
+
+
 @app.get("/test")
 def test_push():
-    push("Test alert", "gym-watch is wired up and can reach your phone.", tags="white_check_mark")
-    return jsonify(ok=True)
+    push("Test alert", "gym-watch is connected and can reach your phone.\n\nNothing else to do.", "default")
+    return jsonify(ok=True, dry_run=DRY_RUN)
 
 
 load_state()
