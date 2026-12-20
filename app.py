@@ -752,7 +752,8 @@ def poll_once() -> dict:
                 result["boss_image"] = boss_img or None
                 card = img_url("boss", boss_img, "jpg") or banner
                 icon = img_url("icon", boss_img, "png") or img_url("icon", raid.get("eggImageUrl") or "", "png")
-                push(f"Hatched: {boss or 'boss'} — {gym['name']}", body, "high",
+                display_boss = f"Shadow {boss}" if boss and tier_text.startswith("Shadow") else boss
+                push(f"Hatched: {display_boss or 'boss'} — {gym['name']}", body, "high",
                      ["crossed_swords"], card, icon)
                 result["events"].append("hatch")
 
