@@ -8,6 +8,7 @@ poller plus a tiny HTTP surface so it survives on Render's free web tier.
 from __future__ import annotations
 
 import json
+import hmac
 import logging
 import math
 import os
@@ -60,6 +61,7 @@ SMTP_PASS = os.getenv("SMTP_PASS", "").strip()
 MAIL_TO = os.getenv("MAIL_TO", "").strip()
 
 WEBHOOK_URL = os.getenv("WEBHOOK_URL", "").strip()
+TEST_NOTIFICATION_TOKEN = os.getenv("TEST_NOTIFICATION_TOKEN", "").strip()
 
 MAP_LINK = f"https://pokemongo.com/map?lat={TARGET_LAT}&lng={TARGET_LNG}&z=18"
 
@@ -533,6 +535,35 @@ def check():
 @app.get("/raw")
 def raw():
     return jsonify(raw=_state.get("last_raw"), schema=_active_extra)
+
+
+@app.post("/test-notifications")
+def test_notifications():
+    supplied = request.headers.get("X-Test-Token", "")
+    if not TEST_NOTIFICATION_TOKEN:
+        return jsonify(error="TEST_NOTIFICATION_TOKEN is not configured"), 503
+    if not hmac.compare_digest(supplied, TEST_NOTIFICATION_TOKEN):
+        return jsonify(error="Unauthorized"), 401
+
+    push(
+        "Egg reported — Test Gym",
+        "A 5-star raid egg has appeared.\n\n"
+        "Hatches at 13:15 (20 min from now).\n"
+        "Gym: Test Gym\n\n"
+        "Tap to open the map.\n\n"
+        "[SIMULATED TEST — not a real raid]",
+        "high",
+    )
+    push(
+        "Hatched: Mewtwo — Test Gym",
+        "The 5-star egg hatched into Mewtwo.\n\n"
+        "Raid ends around 13:45 (30 min from now).\n"
+        "Gym: Test Gym\n\n"
+        "Tap to open the map.\n\n"
+        "[SIMULATED TEST — not a real raid]",
+        "high",
+    )
+    return jsonify(ok=True, sent=["egg", "hatch"], simulated=True)
 
 
 @app.get("/test")
